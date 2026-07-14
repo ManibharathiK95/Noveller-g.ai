@@ -1,0 +1,1 @@
+npm install @tiptap/react @tiptap/pm @tiptap/starter-kit @tiptap/extension-underline @tiptap/extension-text-align tiptap-pagination-plus docx file-saver jspdf html2canvas
