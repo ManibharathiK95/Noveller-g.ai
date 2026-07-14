@@ -40,3 +40,32 @@ body {
   color: rgba(156, 163, 175, 0.5);
 }
 
+/* This makes the editor look like real A4 paper */
+.tiptap-page {
+  background: white;
+  width: 794px;
+  height: 1123px; /* This height ensures ~45 lines of text */
+  margin-bottom: 30px;
+  padding: 80px;
+  box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+  font-family: 'Georgia', serif;
+  font-size: 18px;
+  line-height: 1.6;
+  position: relative;
+}
+
+/* Automatic Page Numbering */
+.tiptap-page::after {
+  content: "Page " attr(data-page-number);
+  position: absolute;
+  bottom: 40px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 12px;
+  color: #999;
+}
+
+/* Hide the outline when typing */
+.tiptap:focus {
+  outline: none;
+}
