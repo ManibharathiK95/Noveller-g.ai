@@ -1,0 +1,6 @@
+{
+  "name": "Tamil Trilogy Novel Writer",
+  "description": "A professional writing workspace for creating Tamil novel trilogies, featuring real-time English-to-Tamil phonetic transliteration typing, hierarchal Chapter/Scene/Page nesting, word counting, and seamless cross-device synchronization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
