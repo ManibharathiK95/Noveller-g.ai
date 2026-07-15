@@ -1362,7 +1362,7 @@ export default function App() {
                   title="Save Manuscript to Cloud"
                 >
                   <Save className="w-3 h-3" />
-                  <span className="hidden sm:inline">Upload</span>
+                  <span>Upload</span>
                 </button>
 
                 <button
@@ -1374,7 +1374,7 @@ export default function App() {
                   title="Download Manuscript from Cloud"
                 >
                   <RefreshCw className={`w-3 h-3 ${isSyncing ? "animate-spin" : ""}`} />
-                  <span className="hidden sm:inline">Download</span>
+                  <span>Download</span>
                 </button>
 
                 {/* Sync Status Badge */}
