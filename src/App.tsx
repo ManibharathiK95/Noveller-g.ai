@@ -27,12 +27,31 @@ import {
   Wifi,
   WifiOff,
   LogOut,
-  FolderOpen
+  FolderOpen,
+  Bold,
+  Italic,
+  Underline,
+  AlignLeft,
+  AlignCenter,
+  AlignRight,
+  AlignJustify
 } from "lucide-react";
 import { Book, Chapter, Scene, Page, Trilogy, ActiveSelection } from "./types";
 import { transliterateText, transliterateWord } from "./transliterate";
 import TrilogyTree from "./components/TrilogyTree";
 import CheatSheet from "./components/CheatSheet";
+
+// Tiptap Rich-Text Editor imports
+import { useEditor, EditorContent } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import UnderlineExtension from "@tiptap/extension-underline";
+import TextAlign from "@tiptap/extension-text-align";
+
+// Export & formatting libraries
+import { saveAs } from "file-saver";
+import { Document, Packer, Paragraph, TextRun, AlignmentType } from "docx";
+import jsPDF from "jspdf";
+import html2canvas from "html2canvas";
 
 // Helper to generate unique IDs
 const generateId = () => Math.random().toString(36).substring(2, 11);
@@ -40,8 +59,10 @@ const generateId = () => Math.random().toString(36).substring(2, 11);
 // Helper to count words (supports both Latin and Tamil character groups)
 const getWordCount = (text: string): number => {
   if (!text) return 0;
+  // Strip HTML tags
+  const cleanText = text.replace(/<[^>]*>/g, " ");
   // Match groups of non-whitespace characters
-  const words = text.trim().match(/\S+/g);
+  const words = cleanText.trim().match(/\S+/g);
   return words ? words.length : 0;
 };
 
@@ -165,6 +186,32 @@ export default function App() {
   const [fontSize, setFontSize] = useState<number>(18);
   const [theme, setTheme] = useState<"midnight" | "ivory" | "dark" | "slate">("midnight");
   const [tamilMode, setTamilMode] = useState<boolean>(true);
+  const [lineSpacing, setLineSpacing] = useState<string>("1.5");
+  const [linesPerPage, setLinesPerPage] = useState<number>(35);
+  const [autoAdjustLines, setAutoAdjustLines] = useState<boolean>(true);
+
+  // Auto-calculate ideal lines per page based on font size and line spacing
+  const getRecommendedLinesPerPage = (size: number, spacing: string): number => {
+    let lines = 35;
+    if (size > 18) {
+      lines -= Math.round((size - 18) / 1.5);
+    } else if (size < 18) {
+      lines += Math.round((18 - size) / 1.5);
+    }
+    const spacingNum = parseFloat(spacing);
+    if (spacingNum > 1.5) {
+      lines -= Math.round((spacingNum - 1.5) * 10);
+    } else if (spacingNum < 1.5) {
+      lines += Math.round((1.5 - spacingNum) * 10);
+    }
+    return Math.max(30, Math.min(40, lines));
+  };
+
+  useEffect(() => {
+    if (autoAdjustLines) {
+      setLinesPerPage(getRecommendedLinesPerPage(fontSize, lineSpacing));
+    }
+  }, [fontSize, lineSpacing, autoAdjustLines]);
 
   // Layout states
   const [showTreeSidebar, setShowTreeSidebar] = useState<boolean>(true);
@@ -185,6 +232,33 @@ export default function App() {
   });
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncSuccessMessage, setSyncSuccessMessage] = useState<string | null>(null);
+
+  const [customApiUrl, setCustomApiUrl] = useState<string>(() => {
+    return localStorage.getItem("tamil_trilogy_writer_api_url") || "";
+  });
+  const [showServerInput, setShowServerInput] = useState<boolean>(false);
+
+  // Get active API server URL
+  const getApiUrl = (endpoint: string): string => {
+    if (customApiUrl.trim()) {
+      const trimmedBase = customApiUrl.trim().replace(/\/+$/, "");
+      return `${trimmedBase}${endpoint}`;
+    }
+    
+    const isLocalOrDevServer = 
+      window.location.hostname === "localhost" || 
+      window.location.hostname === "127.0.0.1" || 
+      window.location.hostname.includes(".run.app") || 
+      window.location.hostname.includes("aistudio.google");
+      
+    if (isLocalOrDevServer) {
+      return endpoint;
+    }
+    
+    // Default fallback to the main Cloud Run environment
+    const prodServer = "https://ais-pre-tktf4o5qgtaoir3gqvewlj-867644148803.europe-west2.run.app";
+    return `${prodServer}${endpoint}`;
+  };
 
   // Toast notifications
   const [toastMessage, setToastMessage] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
@@ -245,6 +319,145 @@ export default function App() {
   const activeScene = activeChapter?.scenes.find((s) => s.id === activeSelection.sceneId) || null;
   const activePage = activeScene?.pages.find((p) => p.id === activeSelection.pageId) || null;
 
+  // References for keeping state fresh in Tiptap event handlers (prevents stale closures)
+  const tamilModeRef = useRef(tamilMode);
+  const activeSelectionRef = useRef(activeSelection);
+  const activePageRef = useRef(activePage);
+  const linesPerPageRef = useRef(linesPerPage);
+
+  useEffect(() => {
+    tamilModeRef.current = tamilMode;
+  }, [tamilMode]);
+
+  useEffect(() => {
+    activeSelectionRef.current = activeSelection;
+    activePageRef.current = activePage;
+  }, [activeSelection, activePage]);
+
+  useEffect(() => {
+    linesPerPageRef.current = linesPerPage;
+  }, [linesPerPage]);
+
+  // Initialize Tiptap Editor
+  const editor = useEditor({
+    extensions: [
+      StarterKit,
+      UnderlineExtension,
+      TextAlign.configure({
+        types: ["heading", "paragraph"],
+      }),
+    ],
+    content: activePage ? activePage.content : "",
+    onUpdate: ({ editor }) => {
+      const html = editor.getHTML();
+      
+      // Update page content in state safely
+      const freshSel = activeSelectionRef.current;
+      if (!freshSel.chapterId || !freshSel.sceneId || !freshSel.pageId) return;
+
+      setTrilogy((prev) => {
+        const updatedBooks = prev.books.map((book) => {
+          if (book.id !== freshSel.bookId) return book;
+
+          const updatedChapters = book.chapters.map((chapter) => {
+            if (chapter.id !== freshSel.chapterId) return chapter;
+
+            const updatedScenes = chapter.scenes.map((scene) => {
+              if (scene.id !== freshSel.sceneId) return scene;
+
+              const updatedPages = scene.pages.map((page) => {
+                if (page.id !== freshSel.pageId) return page;
+
+                return {
+                  ...page,
+                  content: html,
+                  wordCount: getWordCount(html),
+                  updatedAt: Date.now()
+                };
+              });
+
+              return { ...scene, pages: updatedPages, updatedAt: Date.now() };
+            });
+
+            return { ...chapter, scenes: updatedScenes, updatedAt: Date.now() };
+          });
+
+          return { ...book, chapters: updatedChapters, updatedAt: Date.now() };
+        });
+
+        return { ...prev, books: updatedBooks, updatedAt: Date.now() };
+      });
+
+      // Auto-rearranging / page overflow split logic (customizable linesPerPage, e.g. 30-40 lines)
+      const text = editor.getText();
+      const lines = text.split("\n");
+      const targetLinesLimit = linesPerPageRef.current;
+      if (lines.length > targetLinesLimit) {
+        const keptLines = lines.slice(0, targetLinesLimit).join("\n");
+        const overflowLines = lines.slice(targetLinesLimit).join("\n");
+
+        const overflowHTML = overflowLines
+          .split("\n")
+          .map((line) => `<p>${line}</p>`)
+          .join("");
+
+        const keptHTML = keptLines
+          .split("\n")
+          .map((line) => `<p>${line}</p>`)
+          .join("");
+
+        if (freshSel.chapterId && freshSel.sceneId && freshSel.pageId) {
+          handleSplitPage(
+            freshSel.chapterId,
+            freshSel.sceneId,
+            freshSel.pageId,
+            keptHTML,
+            overflowHTML
+          );
+        }
+      }
+    },
+    editorProps: {
+      handleKeyDown(view, event) {
+        if (!tamilModeRef.current) return false;
+        const char = event.key;
+        if (char === " " || char === "Enter" || char === "." || char === "," || char === "?" || char === "!") {
+          const { state, dispatch } = view;
+          const { selection } = state;
+          if (!selection.empty) return false;
+
+          const $from = selection.$from;
+          const pos = $from.pos;
+          const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, undefined);
+
+          const lastWordMatch = textBefore.match(/([a-zA-Z]+)$/);
+          if (lastWordMatch) {
+            const englishWord = lastWordMatch[1];
+            const wordStartOffset = lastWordMatch.index!;
+            const wordStartPos = pos - (textBefore.length - wordStartOffset);
+
+            const tamilWord = transliterateWord(englishWord);
+
+            const tr = state.tr.replaceWith(wordStartPos, pos, state.schema.text(tamilWord));
+            dispatch(tr);
+            return false;
+          }
+        }
+        return false;
+      },
+    },
+  });
+
+  // Sync editor content with selected page
+  useEffect(() => {
+    if (editor && activePage) {
+      const currentContent = editor.getHTML();
+      if (currentContent !== activePage.content && editor.getText() !== activePage.content) {
+        editor.commands.setContent(activePage.content || "<p></p>");
+      }
+    }
+  }, [activeSelection.pageId, editor]);
+
   // Perform full fetch sync from cloud
   const performCloudSyncDownload = async () => {
     if (!syncKey.trim()) {
@@ -257,7 +470,7 @@ export default function App() {
     setSyncSuccessMessage(null);
 
     try {
-      const response = await fetch(`/api/sync/${encodeURIComponent(syncKey.trim())}`);
+      const response = await fetch(getApiUrl(`/api/sync/${encodeURIComponent(syncKey.trim())}`));
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
         throw new Error(errData.error || "Failed to download synchronized data from cloud.");
@@ -310,7 +523,7 @@ export default function App() {
     if (showUIMessage) setSyncSuccessMessage(null);
 
     try {
-      const response = await fetch(`/api/sync/${encodeURIComponent(syncKey.trim())}`, {
+      const response = await fetch(getApiUrl(`/api/sync/${encodeURIComponent(syncKey.trim())}`), {
         method: "POST",
         headers: {
           "Content-Type": "application/json"
@@ -387,6 +600,82 @@ export default function App() {
 
       return { ...prev, books: updatedBooks, updatedAt: Date.now() };
     });
+  };
+
+  // Split page upon A4 overflow (approx 45 lines)
+  const handleSplitPage = (chapterId: string, sceneId: string, pageId: string, keepContent: string, overflowContent: string) => {
+    const newId = generateId();
+
+    setTrilogy((prev) => {
+      const updatedBooks = prev.books.map((b) => {
+        if (b.id !== activeSelection.bookId) return b;
+        const updatedChapters = b.chapters.map((c) => {
+          if (c.id !== chapterId) return c;
+          const updatedScenes = c.scenes.map((s) => {
+            if (s.id !== sceneId) return s;
+
+            // Find current page index
+            const pageIndex = s.pages.findIndex((p) => p.id === pageId);
+            if (pageIndex === -1) return s;
+
+            // Update current page content
+            const currentPage = s.pages[pageIndex];
+            const updatedCurrentPage = {
+              ...currentPage,
+              content: keepContent,
+              wordCount: getWordCount(keepContent),
+              updatedAt: Date.now()
+            };
+
+            // Create next page with overflow
+            const nextPageIndex = s.pages.length + 1;
+            const newPage: Page = {
+              id: newId,
+              title: `பக்கம் ${nextPageIndex}: புதிய பக்கம்`,
+              content: overflowContent,
+              wordCount: getWordCount(overflowContent),
+              createdAt: Date.now(),
+              updatedAt: Date.now()
+            };
+
+            // Insert next page right after current page
+            const updatedPages = [...s.pages];
+            updatedPages[pageIndex] = updatedCurrentPage;
+            updatedPages.splice(pageIndex + 1, 0, newPage);
+
+            // Renumber all subsequent pages sequentially (பக்கம் 1, பக்கம் 2, ...)
+            const renumberedPages = updatedPages.map((p, idx) => {
+              if (p.title.startsWith("பக்கம் ")) {
+                const titleParts = p.title.split(":");
+                const suffix = titleParts.slice(1).join(":");
+                return {
+                  ...p,
+                  title: `பக்கம் ${idx + 1}:${suffix || " புதிய பக்கம்"}`
+                };
+              }
+              return p;
+            });
+
+            return {
+              ...s,
+              pages: renumberedPages,
+              updatedAt: Date.now()
+            };
+          });
+          return { ...c, scenes: updatedScenes, updatedAt: Date.now() };
+        });
+        return { ...b, chapters: updatedChapters, updatedAt: Date.now() };
+      });
+      return { ...prev, books: updatedBooks, updatedAt: Date.now() };
+    });
+
+    // Automatically navigate to the newly created overflow page
+    setActiveSelection((prev) => ({
+      ...prev,
+      pageId: newId
+    }));
+
+    showToast("Page overflowed! Created next page", "info");
   };
 
   // Add Chapter to active book
@@ -708,6 +997,9 @@ export default function App() {
     if (confirm("This will convert all English/Latin syllables in this page to Tamil phonetically. Continue?")) {
       const converted = transliterateText(activePage.content);
       updatePageContent(converted);
+      if (editor) {
+        editor.commands.setContent(converted);
+      }
       showToast("Converted whole page!", "success");
     }
   };
@@ -732,14 +1024,92 @@ export default function App() {
   // Export functions
   const downloadPageAsText = () => {
     if (!activePage) return;
+    // Strip HTML for plain text export
+    const plainText = activePage.content.replace(/<[^>]*>/g, "\n").replace(/\n+/g, "\n").trim();
     const element = document.createElement("a");
-    const file = new Blob([activePage.content], { type: "text/plain;charset=utf-8" });
+    const file = new Blob([plainText], { type: "text/plain;charset=utf-8" });
     element.href = URL.createObjectURL(file);
     element.download = `${activePage.title.replace(/\s+/g, "_")}.txt`;
     document.body.appendChild(element);
     element.click();
     document.body.removeChild(element);
     showToast("Downloaded text file", "success");
+  };
+
+  const downloadPageAsWord = async () => {
+    if (!activePage) return;
+    try {
+      const plainText = editor ? editor.getText() : activePage.content.replace(/<[^>]*>/g, "\n");
+      const doc = new Document({
+        sections: [{
+          properties: {},
+          children: [
+            new Paragraph({
+              children: [
+                new TextRun({
+                  text: activePage.title,
+                  bold: true,
+                  size: 28, // 14pt
+                  font: "Georgia",
+                })
+              ],
+              spacing: { after: 200 },
+              alignment: AlignmentType.CENTER,
+            }),
+            ...plainText.split("\n").map((line) => {
+              return new Paragraph({
+                children: [
+                  new TextRun({
+                    text: line,
+                    size: 24, // 12pt
+                    font: "Georgia",
+                  })
+                ],
+                spacing: { after: 120 },
+              });
+            }),
+          ],
+        }],
+      });
+      const blob = await Packer.toBlob(doc);
+      saveAs(blob, `${activePage.title.replace(/\s+/g, "_")}.docx`);
+      showToast("Page saved as Word document!", "success");
+    } catch (e) {
+      console.error(e);
+      showToast("Failed to save Word document", "error");
+    }
+  };
+
+  const downloadPageAsPDF = async () => {
+    if (!activePage) return;
+    try {
+      const element = document.querySelector(".tiptap-page") as HTMLElement;
+      if (!element) {
+        showToast("Paper element not found", "error");
+        return;
+      }
+      
+      const canvas = await html2canvas(element, {
+        scale: 2, // Sharp high-DPI quality
+        useCORS: true,
+        backgroundColor: theme === "dark" ? "#2D2926" : "#ffffff",
+      });
+      
+      const imgData = canvas.toDataURL("image/png");
+      const pdf = new jsPDF({
+        orientation: "portrait",
+        unit: "mm",
+        format: "a4",
+      });
+      
+      // A4 dimensions: 210mm x 297mm
+      pdf.addImage(imgData, "PNG", 0, 0, 210, 297);
+      pdf.save(`${activePage.title.replace(/\s+/g, "_")}.pdf`);
+      showToast("Page saved as PDF!", "success");
+    } catch (e) {
+      console.error(e);
+      showToast("Failed to save PDF", "error");
+    }
   };
 
   const downloadFullTrilogyCompiled = () => {
@@ -754,7 +1124,9 @@ export default function App() {
         chapter.scenes.forEach((scene) => {
           output += `#### ${scene.title}\n\n`;
           scene.pages.forEach((page) => {
-            output += `${page.content}\n\n---\n\n`;
+            // Strip HTML tags for clean markdown compiling
+            const cleanContent = page.content.replace(/<[^>]*>/g, "\n").replace(/\n+/g, "\n").trim();
+            output += `${cleanContent}\n\n---\n\n`;
           });
         });
       });
@@ -831,7 +1203,7 @@ export default function App() {
   };
 
   return (
-    <div className={`flex flex-col h-screen overflow-hidden font-sans transition-colors duration-200 ${getOuterThemeClass()}`}>
+    <div className={`flex flex-col h-screen overflow-hidden font-sans transition-colors duration-200 theme-${theme} ${getOuterThemeClass()}`}>
       
       {/* Dynamic Toast Notifications */}
       {toastMessage && (
@@ -886,21 +1258,54 @@ export default function App() {
         <div className="flex flex-wrap items-center gap-3">
           
           {/* Cloud Sync Section */}
-          <div className={`flex items-center gap-2 p-1 rounded text-xs border ${
+          <div className={`flex flex-wrap items-center gap-2 p-1 rounded text-xs border ${
             theme === "dark" ? "bg-[#2D2926] border-[#3D3A37]" : "bg-[#F5F2EB] border-[#E5E2DA]"
           }`}>
-            <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded font-mono ${
-              theme === "dark" ? "bg-[#1C1A17] text-[#FAF9F6]" : "bg-white text-[#2D2926]"
-            }`}>
-              <Cloud className="w-3.5 h-3.5 text-[#8C857B]" />
-              <input
-                type="text"
-                value={syncKey}
-                onChange={(e) => setSyncKey(e.target.value.toUpperCase())}
-                placeholder="SYNC KEY"
-                className="bg-transparent border-none outline-none w-24 text-center text-[10px] tracking-wider placeholder-slate-400 font-bold"
-              />
+            <div className="flex items-center gap-2">
+              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded font-mono ${
+                theme === "dark" ? "bg-[#1C1A17] text-[#FAF9F6]" : "bg-white text-[#2D2926]"
+              }`}>
+                <Cloud className="w-3.5 h-3.5 text-[#8C857B]" />
+                <input
+                  type="text"
+                  value={syncKey}
+                  onChange={(e) => setSyncKey(e.target.value.toUpperCase())}
+                  placeholder="SYNC KEY"
+                  className="bg-transparent border-none outline-none w-24 text-center text-[10px] tracking-wider placeholder-slate-400 font-bold"
+                />
+              </div>
+
+              <button
+                onClick={() => setShowServerInput(!showServerInput)}
+                className={`p-1.5 rounded transition-all cursor-pointer ${
+                  customApiUrl.trim()
+                    ? "text-emerald-500 bg-emerald-500/10 hover:bg-emerald-500/20"
+                    : theme === "dark" ? "text-[#A69F94] hover:bg-white/5" : "text-[#8C857B] hover:bg-black/5"
+                }`}
+                title="Configure Sync Server URL (Useful for GitHub Pages)"
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
             </div>
+
+            {showServerInput && (
+              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded font-mono ${
+                theme === "dark" ? "bg-[#1C1A17] text-[#FAF9F6] border border-[#3D3A37]" : "bg-white text-[#2D2926] border border-[#E5E2DA]"
+              }`}>
+                <span className="text-[9px] uppercase font-bold text-[#8C857B]">Server:</span>
+                <input
+                  type="text"
+                  value={customApiUrl}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCustomApiUrl(val);
+                    localStorage.setItem("tamil_trilogy_writer_api_url", val);
+                  }}
+                  placeholder="Default (Auto-Detect)"
+                  className="bg-transparent border-none outline-none text-[10px] w-44 placeholder-slate-400 font-mono"
+                />
+              </div>
+            )}
 
             <button
               onClick={() => performCloudSyncUpload(true)}
@@ -1176,61 +1581,321 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Content Textarea Board */}
-                <div className={`flex-1 flex flex-col p-8 md:p-12 rounded border ${getCanvasBgClass()} transition-all duration-200 min-h-[480px]`}>
-                  <textarea
-                    ref={textareaRef}
-                    value={activePage.content}
-                    onChange={(e) => updatePageContent(e.target.value)}
-                    onKeyDown={handleEditorKeyDown}
-                    style={{ fontSize: `${fontSize}px` }}
-                    className={`flex-1 w-full bg-transparent border-0 outline-none resize-none focus:ring-0 writing-canvas ${getTextAreaFontClass()} ${
-                      theme === "dark" ? "text-[#FAF9F6]" : "text-[#2D2926]"
-                    }`}
-                    placeholder="இங்கே எழுதத் தொடங்குங்கள் (ஆங்கிலத்தில் டைப் செய்தால் தமிழில் மாறும்)..."
-                  />
-                  
-                  {/* Floating Action / Metadata stats bar */}
-                  <div className={`mt-6 pt-4 border-t flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 select-none ${
-                    theme === "dark" ? "border-[#3D3A37] text-[#A69F94]" : "border-[#E5E2DA] text-[#8C857B]"
+                {/* Tiptap Rich Text Toolbar */}
+                {editor && (
+                  <div className={`p-2 rounded border flex flex-wrap gap-2 items-center justify-between transition-colors shadow-sm ${
+                    theme === "dark" ? "bg-[#2D2926]/90 border-[#3D3A37]" : "bg-[#FDFDFD] border-[#E5E2DA]"
                   }`}>
-                    <div className="flex items-center gap-4">
-                      <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/5 ${
-                        theme === "dark" ? "bg-white/5 text-white" : "bg-[#FAF9F6] text-[#2D2926]"
-                      }`}>
-                        <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Page Words:</span>
-                        <span className="font-mono font-bold text-sm">{activePage.wordCount}</span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {/* Bold button */}
+                      <button
+                        onClick={() => editor.chain().focus().toggleBold().run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive("bold")
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Bold (Ctrl+B)"
+                      >
+                        <Bold className="w-4 h-4" />
+                      </button>
+                      
+                      {/* Italic button */}
+                      <button
+                        onClick={() => editor.chain().focus().toggleItalic().run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive("italic")
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Italic (Ctrl+I)"
+                      >
+                        <Italic className="w-4 h-4" />
+                      </button>
+
+                      {/* Underline button */}
+                      <button
+                        onClick={() => editor.chain().focus().toggleUnderline().run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive("underline")
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Underline (Ctrl+U)"
+                      >
+                        <Underline className="w-4 h-4" />
+                      </button>
+
+                      <div className={`w-px h-5 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
+
+                      {/* Align Left */}
+                      <button
+                        onClick={() => editor.chain().focus().setTextAlign("left").run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive({ textAlign: "left" })
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Align Left"
+                      >
+                        <AlignLeft className="w-4 h-4" />
+                      </button>
+
+                      {/* Align Center */}
+                      <button
+                        onClick={() => editor.chain().focus().setTextAlign("center").run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive({ textAlign: "center" })
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Align Center"
+                      >
+                        <AlignCenter className="w-4 h-4" />
+                      </button>
+
+                      {/* Align Right */}
+                      <button
+                        onClick={() => editor.chain().focus().setTextAlign("right").run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive({ textAlign: "right" })
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Align Right"
+                      >
+                        <AlignRight className="w-4 h-4" />
+                      </button>
+
+                      {/* Align Justify */}
+                      <button
+                        onClick={() => editor.chain().focus().setTextAlign("justify").run()}
+                        className={`p-1.5 rounded transition-all cursor-pointer ${
+                          editor.isActive({ textAlign: "justify" })
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Align Justify"
+                      >
+                        <AlignJustify className="w-4 h-4" />
+                      </button>
+
+                      <div className={`w-px h-5 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
+
+                      {/* Heading 1 */}
+                      <button
+                        onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
+                        className={`px-2 py-1 rounded text-xs font-bold transition-all cursor-pointer ${
+                          editor.isActive("heading", { level: 1 })
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Heading 1"
+                      >
+                        H1
+                      </button>
+
+                      {/* Heading 2 */}
+                      <button
+                        onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
+                        className={`px-2 py-1 rounded text-xs font-bold transition-all cursor-pointer ${
+                          editor.isActive("heading", { level: 2 })
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Heading 2"
+                      >
+                        H2
+                      </button>
+
+                      {/* Paragraph */}
+                      <button
+                        onClick={() => editor.chain().focus().setParagraph().run()}
+                        className={`px-2 py-1 rounded text-xs font-bold transition-all cursor-pointer ${
+                          editor.isActive("paragraph")
+                            ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                            : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                        }`}
+                        title="Paragraph Text"
+                      >
+                        P
+                      </button>
+
+                      <div className={`w-px h-5 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
+
+                      {/* Font Size Select */}
+                      <div className="flex items-center gap-1">
+                        <span className="text-[9px] uppercase tracking-wider text-[#8C857B] font-bold">Font:</span>
+                        <select
+                          value={fontSize}
+                          onChange={(e) => setFontSize(parseInt(e.target.value, 10))}
+                          className={`text-xs rounded border px-1.5 py-0.5 focus:outline-none cursor-pointer ${
+                            theme === "dark"
+                              ? "bg-[#1C1A17] border-[#3D3A37] text-white"
+                              : "bg-white border-[#E5E2DA] text-[#2D2926]"
+                          }`}
+                        >
+                          <option value="14">14px</option>
+                          <option value="16">16px</option>
+                          <option value="18">18px</option>
+                          <option value="20">20px</option>
+                          <option value="22">22px</option>
+                          <option value="24">24px</option>
+                          <option value="26">26px</option>
+                          <option value="28">28px</option>
+                        </select>
                       </div>
-                      {activeScene && (
-                        <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5">
-                          <span className="text-[9px] font-bold uppercase tracking-wider">Scene:</span>
-                          <span className={`font-mono text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getSceneWordCount(activeScene)}</span>
-                        </div>
-                      )}
-                      {activeChapter && (
-                        <div className="hidden md:flex items-center gap-1.5 px-2 py-0.5">
-                          <span className="text-[9px] font-bold uppercase tracking-wider">Chapter:</span>
-                          <span className={`font-mono text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getChapterWordCount(activeChapter)}</span>
-                        </div>
-                      )}
+
+                      {/* Line Spacing Select */}
+                      <div className="flex items-center gap-1">
+                        <span className="text-[9px] uppercase tracking-wider text-[#8C857B] font-bold">Spacing:</span>
+                        <select
+                          value={lineSpacing}
+                          onChange={(e) => setLineSpacing(e.target.value)}
+                          className={`text-xs rounded border px-1.5 py-0.5 focus:outline-none cursor-pointer ${
+                            theme === "dark"
+                              ? "bg-[#1C1A17] border-[#3D3A37] text-white"
+                              : "bg-white border-[#E5E2DA] text-[#2D2926]"
+                          }`}
+                        >
+                          <option value="1.0">Single (1.0)</option>
+                          <option value="1.15">1.15</option>
+                          <option value="1.3">1.3</option>
+                          <option value="1.5">1.5</option>
+                          <option value="1.65">1.65</option>
+                          <option value="1.8">1.8 (Novel)</option>
+                          <option value="2.0">Double (2.0)</option>
+                        </select>
+                      </div>
+
+                      {/* Lines/Page Select */}
+                      <div className="flex items-center gap-1">
+                        <span className="text-[9px] uppercase tracking-wider text-[#8C857B] font-bold">Lines/Pg:</span>
+                        <select
+                          value={linesPerPage}
+                          onChange={(e) => {
+                            setLinesPerPage(parseInt(e.target.value, 10));
+                            setAutoAdjustLines(false);
+                          }}
+                          className={`text-xs rounded border px-1.5 py-0.5 focus:outline-none cursor-pointer ${
+                            theme === "dark"
+                              ? "bg-[#1C1A17] border-[#3D3A37] text-white"
+                              : "bg-white border-[#E5E2DA] text-[#2D2926]"
+                          }`}
+                        >
+                          <option value="30">30 lines</option>
+                          <option value="32">32 lines</option>
+                          <option value="35">35 lines</option>
+                          <option value="38">38 lines</option>
+                          <option value="40">40 lines</option>
+                        </select>
+                        <button
+                          onClick={() => setAutoAdjustLines(!autoAdjustLines)}
+                          className={`px-1 py-0.5 rounded text-[8px] font-bold uppercase transition-all cursor-pointer ${
+                            autoAdjustLines
+                              ? "bg-emerald-500/10 text-emerald-500 border border-emerald-500/20"
+                              : "bg-slate-500/10 text-slate-500 border border-slate-500/20"
+                          }`}
+                          title="Auto-adjust lines limit on font size or spacing changes"
+                        >
+                          {autoAdjustLines ? "Auto" : "Manual"}
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-3">
-                      <span className={`font-mono text-[10px] tracking-tight px-2 py-1 rounded ${
-                        theme === "dark" ? "bg-white/5" : "bg-[#FAF9F6]"
-                      }`}>
-                        Est. Reading: {Math.max(1, Math.ceil(activePage.wordCount / 200))} min
-                      </span>
+                    {/* Single-Page Page level export functions */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={downloadPageAsWord}
+                        className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors ${
+                          theme === "dark" 
+                            ? "bg-sky-950/40 text-sky-300 border border-sky-900/40 hover:bg-sky-900/40" 
+                            : "bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100"
+                        }`}
+                        title="Save active A4 page as MS Word Document (.docx)"
+                      >
+                        <span>Word</span>
+                      </button>
+
+                      <button
+                        onClick={downloadPageAsPDF}
+                        className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors ${
+                          theme === "dark" 
+                            ? "bg-rose-950/40 text-rose-300 border border-rose-900/40 hover:bg-rose-900/40" 
+                            : "bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                        }`}
+                        title="Save active A4 page as PDF (.pdf)"
+                      >
+                        <span>PDF</span>
+                      </button>
+
                       <button
                         onClick={downloadPageAsText}
-                        className={`p-1.5 rounded transition-colors cursor-pointer ${
-                          theme === "dark" ? "hover:bg-white/5 text-white" : "hover:bg-[#FAF9F6] text-[#2D2926]"
+                        className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors ${
+                          theme === "dark" 
+                            ? "bg-slate-800 text-slate-300 hover:bg-slate-700" 
+                            : "bg-slate-100 text-slate-700 hover:bg-slate-200"
                         }`}
-                        title="Download Page Text File"
+                        title="Save active A4 page as plain text (.txt)"
                       >
-                        <Download className="w-4 h-4" />
+                        <span>Text</span>
                       </button>
                     </div>
+                  </div>
+                )}
+
+                {/* A4 Paper Canvas */}
+                <div className="overflow-x-auto w-full flex justify-center py-2">
+                  <div 
+                    className={`tiptap-page relative flex flex-col transition-all duration-200 ${getTextAreaFontClass()}`}
+                    style={{ lineHeight: lineSpacing }}
+                    data-page-number={activeBook.chapters
+                      .find((c) => c.id === activeSelection.chapterId)
+                      ?.scenes.find((s) => s.id === activeSelection.sceneId)
+                      ?.pages.findIndex((p) => p.id === activePage.id)! + 1 || 1
+                    }
+                  >
+                    <EditorContent 
+                      editor={editor} 
+                      className={`flex-1 w-full outline-none focus:outline-none writing-canvas ${
+                        theme === "dark" ? "text-[#FAF9F6]" : "text-[#2D2926]"
+                      }`}
+                      style={{ fontSize: `${fontSize}px` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Floating Action / Metadata stats bar */}
+                <div className={`mt-2 pt-4 border-t flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 select-none ${
+                  theme === "dark" ? "border-[#3D3A37] text-[#A69F94]" : "border-[#E5E2DA] text-[#8C857B]"
+                }`}>
+                  <div className="flex items-center gap-4">
+                    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/5 ${
+                      theme === "dark" ? "bg-white/5 text-white" : "bg-[#FAF9F6] text-[#2D2926]"
+                    }`}>
+                      <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Page Words:</span>
+                      <span className="font-mono font-bold text-sm">{activePage.wordCount}</span>
+                    </div>
+                    {activeScene && (
+                      <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5">
+                        <span className="text-[9px] font-bold uppercase tracking-wider">Scene:</span>
+                        <span className={`font-mono text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getSceneWordCount(activeScene)}</span>
+                      </div>
+                    )}
+                    {activeChapter && (
+                      <div className="hidden md:flex items-center gap-1.5 px-2 py-0.5">
+                        <span className="text-[9px] font-bold uppercase tracking-wider">Chapter:</span>
+                        <span className={`font-mono text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getChapterWordCount(activeChapter)}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className={`font-mono text-[10px] tracking-tight px-2 py-1 rounded ${
+                      theme === "dark" ? "bg-white/5" : "bg-[#FAF9F6]"
+                    }`}>
+                      Est. Reading: {Math.max(1, Math.ceil(activePage.wordCount / 200))} min
+                    </span>
                   </div>
                 </div>
 
@@ -1294,7 +1959,7 @@ export default function App() {
                   onClick={() => setTheme("midnight")}
                   className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
                     theme === "midnight"
-                      ? theme === "dark" ? "bg-white text-[#2D2926]" : "bg-[#2D2926] text-white"
+                      ? "bg-[#2D2926] text-white"
                       : "text-[#8C857B] hover:text-[#2D2926]"
                   }`}
                 >
@@ -1304,7 +1969,7 @@ export default function App() {
                   onClick={() => setTheme("ivory")}
                   className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
                     theme === "ivory"
-                      ? theme === "dark" ? "bg-white text-[#2D2926]" : "bg-[#2D2926] text-white"
+                      ? "bg-[#2D2926] text-white"
                       : "text-[#8C857B] hover:text-[#2D2926]"
                   }`}
                 >
@@ -1324,7 +1989,7 @@ export default function App() {
                   onClick={() => setTheme("slate")}
                   className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
                     theme === "slate"
-                      ? theme === "dark" ? "bg-white text-[#2D2926]" : "bg-[#2D2926] text-white"
+                      ? "bg-[#2D2926] text-white"
                       : "text-[#8C857B] hover:text-[#2D2926]"
                   }`}
                 >

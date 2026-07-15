@@ -35,23 +35,46 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Focus and active visual styles */
-.writing-canvas::placeholder {
-  color: rgba(156, 163, 175, 0.5);
-}
-
 /* This makes the editor look like real A4 paper */
 .tiptap-page {
   background: white;
+  color: #2D2926;
   width: 794px;
   height: 1123px; /* This height ensures ~45 lines of text */
   margin-bottom: 30px;
   padding: 80px;
-  box-shadow: 0 5px 15px rgba(0,0,0,0.1);
-  font-family: 'Georgia', serif;
+  box-shadow: 0 5px 15px rgba(0,0,0,0.06), 0 1px 3px rgba(0,0,0,0.04);
   font-size: 18px;
-  line-height: 1.6;
+  line-height: 1.65;
   position: relative;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+/* Theme-specific styles for A4 paper page */
+.theme-dark .tiptap-page {
+  background: #2D2926;
+  color: #FAF9F6;
+  box-shadow: 0 5px 25px rgba(0,0,0,0.35);
+  border: 1px solid #3D3A37;
+}
+
+.theme-ivory .tiptap-page {
+  background: #FAF9F6;
+  color: #2D2926;
+  border: 1px solid #E5E2DA;
+}
+
+.theme-midnight .tiptap-page {
+  background: white;
+  color: #2D2926;
+  border: 1px solid #E5E2DA;
+}
+
+.theme-slate .tiptap-page {
+  background: white;
+  color: #111111;
+  border: 1px solid #E5E5E5;
 }
 
 /* Automatic Page Numbering */
@@ -61,11 +84,31 @@ body {
   bottom: 40px;
   left: 50%;
   transform: translateX(-50%);
-  font-size: 12px;
-  color: #999;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  opacity: 0.5;
 }
 
 /* Hide the outline when typing */
 .tiptap:focus {
   outline: none;
 }
+
+/* Format content in editor nicely */
+.tiptap p {
+  margin-bottom: 1rem;
+}
+
+.tiptap h1, .tiptap h2, .tiptap h3 {
+  font-weight: 700;
+  margin-top: 1.5rem;
+  margin-bottom: 0.75rem;
+}
+
+/* Focus and active visual styles */
+.writing-canvas::placeholder {
+  color: rgba(156, 163, 175, 0.5);
+}
+

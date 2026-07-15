@@ -15,6 +15,18 @@ if (!fs.existsSync(DATA_DIR)) {
 // Enable JSON body parsing with increased limit (for novel content)
 app.use(express.json({ limit: "50mb" }));
 
+// Enable CORS for cross-origin requests (necessary when hosting the frontend on GitHub Pages)
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
+  res.setHeader("Access-Control-Allow-Headers", "X-Requested-With,Content-Type,Accept");
+  res.setHeader("Access-Control-Allow-Credentials", "true");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
 // Security check for sync key to prevent directory traversal
 function isValidSyncKey(key: string): boolean {
   return /^[a-zA-Z0-9_-]{3,30}$/.test(key);
