@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Book as BookIcon,
   BookOpen,
@@ -36,12 +36,32 @@ import {
   AlignRight,
   AlignJustify,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Menu,
+  ChevronRight,
+  Plus,
+  Trash2,
+  Edit2,
+  UserCheck,
+  Layout,
+  Globe
 } from "lucide-react";
 import { Book, Chapter, Scene, Page, Trilogy, ActiveSelection } from "./types";
 import { transliterateText, transliterateWord } from "./transliterate";
 import TrilogyTree from "./components/TrilogyTree";
 import CheatSheet from "./components/CheatSheet";
+import Sidebar from "./components/Sidebar";
+
+// Import Google Drive and Firebase Auth integration helpers
+import { User } from "firebase/auth";
+import {
+  initAuth,
+  googleSignIn,
+  logoutUser,
+  uploadToDrive,
+  downloadFromDrive,
+  getAccessToken
+} from "./auth";
 
 // Tiptap Rich-Text Editor imports
 import { useEditor, EditorContent } from "@tiptap/react";
@@ -220,25 +240,37 @@ export default function App() {
   const [showCheatSheet, setShowCheatSheet] = useState<boolean>(false);
   const [isFocusMode, setIsFocusMode] = useState<boolean>(false);
 
-  // Synchronization states
-  const [syncKey, setSyncKey] = useState<string>(() => {
-    return localStorage.getItem("tamil_trilogy_writer_sync_key") || "";
+  // Tab Wise Rearrange states for laptop and mobile view
+  const [activeSidebarTab, setActiveSidebarTab] = useState<"manuscript" | "settings" | "sync">("manuscript");
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
+
+  // Collapsible groups inside the sidebar
+  const [collapsedGroups, setCollapsedGroups] = useState<{ [key: string]: boolean }>({
+    identity: false,
+    books: false,
+    outliner: false,
+    compilestats: false,
+    aesthetics: false,
+    geometry: false,
+    guide: true,
+    account: false,
+    drive: false
   });
+
+  const toggleGroup = (key: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  // Google Authentication and Drive Synchronization states
+  const [user, setUser] = useState<User | null>(null);
+  const [googleToken, setGoogleToken] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastSynced, setLastSynced] = useState<number | null>(() => {
     const saved = localStorage.getItem("tamil_trilogy_writer_last_synced");
     return saved ? parseInt(saved, 10) : null;
   });
-  const [autoSync, setAutoSync] = useState<boolean>(() => {
-    return localStorage.getItem("tamil_trilogy_writer_auto_sync") === "true";
-  });
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncSuccessMessage, setSyncSuccessMessage] = useState<string | null>(null);
-
-  const [customApiUrl, setCustomApiUrl] = useState<string>(() => {
-    return localStorage.getItem("tamil_trilogy_writer_api_url") || "";
-  });
-  const [showServerInput, setShowServerInput] = useState<boolean>(false);
 
   // Collapsible toolbar states for optimal mobile writing experience
   const [isHeaderCollapsed, setIsHeaderCollapsed] = useState<boolean>(() => {
@@ -250,16 +282,6 @@ export default function App() {
   const [isFooterCollapsed, setIsFooterCollapsed] = useState<boolean>(() => {
     return typeof window !== "undefined" ? window.innerWidth < 768 : false;
   });
-
-  // Get active API server URL
-  const getApiUrl = (endpoint: string): string => {
-    if (customApiUrl.trim()) {
-      const trimmedBase = customApiUrl.trim().replace(/\/+$/, "");
-      return `${trimmedBase}${endpoint}`;
-    }
-    // Relative path is always correct since Express serves both frontend and backend API on the same port
-    return endpoint;
-  };
 
   // Toast notifications
   const [toastMessage, setToastMessage] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
@@ -273,45 +295,144 @@ export default function App() {
     localStorage.setItem("tamil_trilogy_writer_data", JSON.stringify(trilogy));
   }, [trilogy]);
 
-  // Synchronize configuration parameters to local storage
-  useEffect(() => {
-    localStorage.setItem("tamil_trilogy_writer_sync_key", syncKey);
-  }, [syncKey]);
-
-  useEffect(() => {
-    localStorage.setItem("tamil_trilogy_writer_auto_sync", autoSync ? "true" : "false");
-  }, [autoSync]);
-
   // Handle toast timers
   const showToast = (text: string, type: "success" | "error" | "info" = "success") => {
     setToastMessage({ text, type });
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Auto-sync mechanism
+  // Firebase auth state initialization listener
   useEffect(() => {
-    if (autoSync && syncKey.trim()) {
-      // Clear previous timer
-      if (autoSyncTimer.current) {
-        clearInterval(autoSyncTimer.current);
+    const unsubscribe = initAuth(
+      (u, token) => {
+        setUser(u);
+        setGoogleToken(token);
+      },
+      () => {
+        setUser(null);
+        setGoogleToken(null);
       }
-      
-      // Auto save to cloud every 30 seconds of active changes
-      autoSyncTimer.current = setInterval(() => {
-        performCloudSyncUpload(false);
-      }, 30000);
-    } else {
-      if (autoSyncTimer.current) {
-        clearInterval(autoSyncTimer.current);
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // Google Sign In Handler
+  const handleGoogleLogin = async () => {
+    try {
+      setIsSyncing(true);
+      setSyncError(null);
+      setSyncSuccessMessage(null);
+      const result = await googleSignIn();
+      if (result) {
+        setUser(result.user);
+        setGoogleToken(result.accessToken);
+        showToast(`Signed in as ${result.user.email || "User"}`, "success");
       }
+    } catch (err: any) {
+      setSyncError(err.message || "Sign in failed");
+      showToast(err.message || "Failed to sign in with Google", "error");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Google Sign Out Handler
+  const handleGoogleLogout = async () => {
+    try {
+      setIsSyncing(true);
+      await logoutUser();
+      setUser(null);
+      setGoogleToken(null);
+      showToast("Signed out successfully.", "info");
+    } catch (err: any) {
+      showToast("Sign out failed", "error");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Google Drive Upload Handler (saves trilogy data)
+  const handleDriveUpload = async () => {
+    if (!googleToken) {
+      showToast("Please sign in with Google first.", "error");
+      return;
     }
 
-    return () => {
-      if (autoSyncTimer.current) {
-        clearInterval(autoSyncTimer.current);
+    const confirmed = window.confirm(
+      "Are you sure you want to save the current trilogy manuscript to Google Drive? This will overwrite your previously saved copy."
+    );
+    if (!confirmed) return;
+
+    setIsSyncing(true);
+    setSyncError(null);
+    setSyncSuccessMessage(null);
+
+    try {
+      const res = await uploadToDrive(googleToken, trilogy);
+      if (res.success) {
+        const syncedTime = Date.now();
+        setLastSynced(syncedTime);
+        localStorage.setItem("tamil_trilogy_writer_last_synced", syncedTime.toString());
+        setSyncSuccessMessage("Manuscript saved to Google Drive successfully!");
+        showToast("Uploaded to Google Drive!", "success");
       }
-    };
-  }, [autoSync, syncKey, trilogy]);
+    } catch (err: any) {
+      setSyncError(err.message || "Drive upload failed.");
+      showToast("Failed to save to Google Drive.", "error");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Google Drive Download Handler (restores trilogy data)
+  const handleDriveDownload = async () => {
+    if (!googleToken) {
+      showToast("Please sign in with Google first.", "error");
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "Download manuscript from Google Drive? This will OVERWRITE your current unsaved local changes."
+    );
+    if (!confirmed) return;
+
+    setIsSyncing(true);
+    setSyncError(null);
+    setSyncSuccessMessage(null);
+
+    try {
+      const downloadedTrilogy = await downloadFromDrive(googleToken);
+      if (downloadedTrilogy && downloadedTrilogy.books) {
+        setTrilogy(downloadedTrilogy);
+
+        // Adjust active selection safely based on loaded data
+        const fBook = downloadedTrilogy.books[0];
+        const fChapter = fBook.chapters[0] || null;
+        const fScene = fChapter?.scenes[0] || null;
+        const fPage = fScene?.pages[0] || null;
+
+        setActiveSelection({
+          bookId: "book-1",
+          chapterId: fChapter ? fChapter.id : null,
+          sceneId: fScene ? fScene.id : null,
+          pageId: fPage ? fPage.id : null
+        });
+
+        const syncedTime = Date.now();
+        setLastSynced(syncedTime);
+        localStorage.setItem("tamil_trilogy_writer_last_synced", syncedTime.toString());
+        setSyncSuccessMessage("Manuscript loaded from Google Drive successfully!");
+        showToast("Downloaded from Google Drive!", "success");
+      } else {
+        throw new Error("Invalid manuscript format found on Google Drive.");
+      }
+    } catch (err: any) {
+      setSyncError(err.message || "Drive download failed.");
+      showToast(err.message || "Failed to download from Google Drive.", "error");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   // Active state selectors
   const activeBook = trilogy.books.find((b) => b.id === activeSelection.bookId)!;
@@ -340,14 +461,16 @@ export default function App() {
   }, [linesPerPage]);
 
   // Initialize Tiptap Editor
+  const extensions = useMemo(() => [
+    StarterKit,
+    UnderlineExtension,
+    TextAlign.configure({
+      types: ["heading", "paragraph"],
+    }),
+  ], []);
+
   const editor = useEditor({
-    extensions: [
-      StarterKit,
-      UnderlineExtension,
-      TextAlign.configure({
-        types: ["heading", "paragraph"],
-      }),
-    ],
+    extensions,
     content: activePage ? activePage.content : "",
     onUpdate: ({ editor }) => {
       const html = editor.getHTML();
@@ -484,100 +607,6 @@ export default function App() {
       }
     }
   }, [activeSelection.pageId, editor]);
-
-  // Perform full fetch sync from cloud
-  const performCloudSyncDownload = async () => {
-    if (!syncKey.trim()) {
-      setSyncError("Please enter a valid Sync Key first.");
-      return;
-    }
-
-    setIsSyncing(true);
-    setSyncError(null);
-    setSyncSuccessMessage(null);
-
-    try {
-      const response = await fetch(getApiUrl(`/api/sync/${encodeURIComponent(syncKey.trim())}`));
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to download synchronized data from cloud.");
-      }
-
-      const cloudData = await response.json();
-      
-      // Merge/replace data
-      if (cloudData.books) {
-        setTrilogy(cloudData);
-        
-        // Adjust active selection safely
-        const fBook = cloudData.books[0];
-        const fChapter = fBook.chapters[0] || null;
-        const fScene = fChapter?.scenes[0] || null;
-        const fPage = fScene?.pages[0] || null;
-
-        setActiveSelection({
-          bookId: "book-1",
-          chapterId: fChapter ? fChapter.id : null,
-          sceneId: fScene ? fScene.id : null,
-          pageId: fPage ? fPage.id : null
-        });
-
-        const syncedTime = cloudData.syncedAt || Date.now();
-        setLastSynced(syncedTime);
-        localStorage.setItem("tamil_trilogy_writer_last_synced", syncedTime.toString());
-        setSyncSuccessMessage("Manuscript synced down from cloud successfully!");
-        showToast("Synchronized from cloud!", "success");
-      } else {
-        throw new Error("Invalid manuscript payload received.");
-      }
-    } catch (e: any) {
-      console.error(e);
-      setSyncError(e.message || "Cloud connection failure.");
-    } finally {
-      setIsSyncing(false);
-    }
-  };
-
-  // Perform upload sync to cloud
-  const performCloudSyncUpload = async (showUIMessage: boolean = true) => {
-    if (!syncKey.trim()) {
-      if (showUIMessage) setSyncError("Please enter a valid Sync Key first.");
-      return;
-    }
-
-    setIsSyncing(true);
-    setSyncError(null);
-    if (showUIMessage) setSyncSuccessMessage(null);
-
-    try {
-      const response = await fetch(getApiUrl(`/api/sync/${encodeURIComponent(syncKey.trim())}`), {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(trilogy)
-      });
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to sync manuscript to cloud.");
-      }
-
-      const resData = await response.json();
-      const syncedTime = resData.syncedAt || Date.now();
-      setLastSynced(syncedTime);
-      localStorage.setItem("tamil_trilogy_writer_last_synced", syncedTime.toString());
-      if (showUIMessage) {
-        setSyncSuccessMessage("Manuscript synchronized up to cloud successfully!");
-        showToast("Synchronized to cloud!", "success");
-      }
-    } catch (e: any) {
-      console.error(e);
-      if (showUIMessage) setSyncError(e.message || "Cloud upload failure.");
-    } finally {
-      setIsSyncing(false);
-    }
-  };
 
   // State modification actions
 
@@ -1230,7 +1259,7 @@ export default function App() {
   };
 
   return (
-    <div className={`flex flex-col h-screen overflow-hidden font-sans transition-colors duration-200 theme-${theme} ${getOuterThemeClass()}`}>
+    <div className={`flex h-screen w-screen overflow-hidden font-sans transition-colors duration-200 theme-${theme} ${getOuterThemeClass()}`}>
       
       {/* Dynamic Toast Notifications */}
       {toastMessage && (
@@ -1244,998 +1273,543 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Header & Settings Ribbons (Collapsible on Mobile) */}
-      <div className="flex flex-col shrink-0">
-        {/* Minimal Mobile Header (shown only when collapsed on mobile) */}
-        {isHeaderCollapsed && (
-          <div className={`md:hidden flex items-center justify-between px-4 py-2 border-b transition-all ${
-            theme === "dark" ? "bg-[#1C1A17] border-[#3D3A37]" : "bg-white border-[#E5E2DA]"
-          }`}>
-            <div className="flex items-center gap-2 overflow-hidden">
-              <BookIcon className={`w-3.5 h-3.5 shrink-0 ${theme === "dark" ? "text-slate-400" : "text-[#8C857B]"}`} />
-              <span className={`font-serif font-bold text-xs truncate ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>
-                {trilogy.title || "Untitled Trilogy"}
-              </span>
-              <span className="text-[10px] text-gray-400 font-mono shrink-0">/</span>
-              <span className={`font-tamil-sans font-medium text-xs truncate text-[#8C857B]`}>
-                {activeBook.title}
-              </span>
-            </div>
+      {/* MOBILE BACKDROP DRAWER OVERLAY */}
+      {mobileSidebarOpen && (
+        <div
+          onClick={() => setMobileSidebarOpen(false)}
+          className="fixed inset-0 bg-black/50 z-40 md:hidden"
+        />
+      )}
+
+      {/* LEFT SIDEBAR PANEL COMPONENT */}
+      <Sidebar
+        trilogy={trilogy}
+        activeSelection={activeSelection}
+        setActiveSelection={setActiveSelection}
+        user={user}
+        googleToken={googleToken}
+        isSyncing={isSyncing}
+        lastSynced={lastSynced}
+        theme={theme}
+        setTheme={setTheme}
+        fontStyle={fontStyle}
+        setFontStyle={setFontStyle}
+        fontSize={fontSize}
+        setFontSize={setFontSize}
+        lineSpacing={lineSpacing}
+        setLineSpacing={setLineSpacing}
+        showTreeSidebar={showTreeSidebar}
+        setShowTreeSidebar={setShowTreeSidebar}
+        mobileSidebarOpen={mobileSidebarOpen}
+        setMobileSidebarOpen={setMobileSidebarOpen}
+        handleBookChange={handleBookChange}
+        handleAddChapter={handleAddChapter}
+        handleRenameChapter={handleRenameChapter}
+        handleDeleteChapter={handleDeleteChapter}
+        handleAddScene={handleAddScene}
+        handleRenameScene={handleRenameScene}
+        handleDeleteScene={handleDeleteScene}
+        handleAddPage={handleAddPage}
+        handleRenamePage={handleRenamePage}
+        handleDeletePage={handleDeletePage}
+        handleGoogleLogin={handleGoogleLogin}
+        handleGoogleLogout={handleGoogleLogout}
+        handleDriveUpload={handleDriveUpload}
+        handleDriveDownload={handleDriveDownload}
+        downloadFullTrilogyCompiled={downloadFullTrilogyCompiled}
+        getTrilogyWordCount={getTrilogyWordCount}
+        getBookWordCount={getBookWordCount}
+        updateTrilogyInfo={updateTrilogyInfo}
+      />
+
+      {/* RIGHT SIDE WRITING AREA - RIGHT SIDE PAGE ONLY CONSTRAINT */}
+      <section className={`flex-1 flex flex-col h-full overflow-hidden ${getThemeClass()} transition-all duration-200 relative`}>
+        
+        {/* Active Breadcrumb / Mobile Toggle bar */}
+        <div className="px-4 py-2.5 border-b flex items-center justify-between text-xs shrink-0 bg-black/10 select-none">
+          <div className="flex items-center gap-2 overflow-hidden">
+            {/* Mobile Sidebar open hamburger button */}
             <button
-              onClick={() => setIsHeaderCollapsed(false)}
-              className={`px-2.5 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-all border ${
-                theme === "dark" 
-                  ? "bg-[#2D2926] border-[#3D3A37] text-white hover:bg-[#3D3A37]" 
-                  : "bg-white border-[#E5E2DA] text-[#2D2926] hover:bg-gray-50 shadow-sm"
-              }`}
+              onClick={() => setMobileSidebarOpen(true)}
+              className="md:hidden p-1.5 hover:bg-black/10 rounded cursor-pointer text-slate-400 hover:text-white"
+              title="Open Menu Sidebar"
             >
-              <span>Menu</span>
-              <ChevronDown className="w-3 h-3 text-[#8C857B] animate-bounce" />
+              <Menu className="w-4 h-4" />
+            </button>
+
+            {/* Toggle tree sidebar on desktop */}
+            <button
+              onClick={() => setShowTreeSidebar(!showTreeSidebar)}
+              disabled={isFocusMode}
+              className="hidden md:flex p-1.5 hover:bg-black/10 rounded cursor-pointer text-slate-400 hover:text-white items-center gap-1.5 disabled:opacity-40 transition-colors"
+              title="Toggle Outliner Sidebar"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+            </button>
+
+            <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 bg-slate-800/40 text-indigo-300 rounded border border-slate-800">
+              Active Page
+            </span>
+
+            <div className="flex items-center gap-1 text-slate-400 text-[11px] truncate">
+              <span className="font-tamil-sans font-medium text-slate-300 truncate max-w-[80px] sm:max-w-[120px]">
+                {activeBook.title.split(":")[0]}
+              </span>
+              {activeChapter && (
+                <>
+                  <span>/</span>
+                  <span className="font-tamil-sans truncate text-slate-300 max-w-[80px] sm:max-w-[120px]">
+                    {activeChapter.title.split(":")[0]}
+                  </span>
+                </>
+              )}
+              {activePage && (
+                <>
+                  <span>/</span>
+                  <span className="font-tamil-sans font-bold text-indigo-400 truncate max-w-[80px] sm:max-w-[120px]">
+                    {activePage.title}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Right actions: Word count, focus button */}
+          <div className="flex items-center gap-2 shrink-0">
+            {activePage && (
+              <span className={`text-[9px] px-2 py-1 rounded font-mono font-bold ${
+                theme === "dark" ? "bg-white/10 text-white" : "bg-black/15 text-slate-900 border border-slate-300/40"
+              }`} title="Page Capacity Bounds">
+                Page Chars: {editor ? editor.getText().length : 0} / 4098
+              </span>
+            )}
+
+            <button
+              onClick={() => setIsFocusMode(!isFocusMode)}
+              className="p-1.5 hover:bg-black/10 rounded text-slate-400 hover:text-white transition-colors cursor-pointer text-[11px] font-medium flex items-center gap-1"
+              title="Toggle Focus Writing Mode (Distraction-Free)"
+            >
+              {isFocusMode ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="hidden sm:inline">Exit Focus</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5 text-indigo-400" />
+                  <span className="hidden sm:inline">Focus Mode</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Sync status alert / diagnostics box */}
+        {(syncError || syncSuccessMessage) && (
+          <div className={`mx-6 mt-4 p-3 rounded-lg text-xs flex justify-between items-center shrink-0 border ${
+            syncError 
+              ? "bg-rose-950/20 text-rose-300 border-rose-900/60" 
+              : "bg-emerald-950/20 text-emerald-300 border-emerald-900/60"
+          }`}>
+            <div className="flex items-center gap-2">
+              <CloudLightning className="w-4 h-4" />
+              <span>{syncError || syncSuccessMessage}</span>
+            </div>
+            <button 
+              onClick={() => { setSyncError(null); setSyncSuccessMessage(null); }}
+              className="font-bold underline hover:no-underline ml-4 cursor-pointer"
+            >
+              Dismiss
             </button>
           </div>
         )}
 
-        {/* Full Header Panel */}
-        <div className={isHeaderCollapsed ? "hidden md:block" : "block"}>
-          {/* Top Header Bar */}
-          <header className={`flex flex-col md:flex-row md:items-center justify-between px-8 py-4 border-b shrink-0 gap-4 transition-colors ${
-            theme === "dark" ? "bg-[#1C1A17] border-[#3D3A37]" : "bg-white border-[#E5E2DA]"
-          }`}>
-            <div className="flex items-center gap-3">
-              <div className={`p-2 rounded text-white shadow-sm transition-colors ${
-                theme === "dark" ? "bg-[#3D3A37]" : "bg-[#2D2926]"
-              }`}>
-                <BookIcon className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={trilogy.title}
-                    onChange={(e) => updateTrilogyInfo(e.target.value, trilogy.author)}
-                    className={`font-serif font-black tracking-tight text-lg md:text-xl bg-transparent focus:outline-none border-b border-transparent focus:border-[#8C857B] px-1 py-0.5 transition-all font-tamil-serif w-64 md:w-80 ${
-                      theme === "dark" ? "text-white" : "text-[#2D2926]"
-                    }`}
-                    placeholder="Trilogy Title"
-                  />
-                </div>
-                <div className="flex items-center gap-1 text-[11px] pl-1.5">
-                  <span className={theme === "dark" ? "text-[#A69F94]" : "text-[#8C857B]"}>By</span>
-                  <input
-                    type="text"
-                    value={trilogy.author}
-                    onChange={(e) => updateTrilogyInfo(trilogy.title, e.target.value)}
-                    className={`bg-transparent focus:outline-none border-b border-transparent focus:border-[#8C857B] px-1 py-0.5 font-tamil-serif font-medium w-40 text-xs italic ${
-                      theme === "dark" ? "text-[#FAF9F6]/80" : "text-[#2D2926]/80"
-                    }`}
-                    placeholder="Author Name"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Cloud Sync & Workspace Controllers */}
-            <div className="flex flex-wrap items-center gap-3">
+        {/* Main Writing Canvas Workspace */}
+        <div className="flex-1 overflow-y-auto p-1.5 sm:p-4 md:p-8 flex justify-center">
+          {activePage ? (
+            <div className="w-full max-w-3xl flex flex-col h-full space-y-4">
               
-              {/* Cloud Sync Section */}
-              <div className={`flex flex-wrap items-center gap-2 p-1 rounded text-xs border ${
-                theme === "dark" ? "bg-[#2D2926] border-[#3D3A37]" : "bg-[#F5F2EB] border-[#E5E2DA]"
-              }`}>
-                <div className="flex items-center gap-2">
-                  <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded font-mono ${
-                    theme === "dark" ? "bg-[#1C1A17] text-[#FAF9F6]" : "bg-white text-[#2D2926]"
-                  }`}>
-                    <Cloud className="w-3.5 h-3.5 text-[#8C857B]" />
-                    <input
-                      type="text"
-                      value={syncKey}
-                      onChange={(e) => setSyncKey(e.target.value.toUpperCase())}
-                      placeholder="SYNC KEY"
-                      className="bg-transparent border-none outline-none w-24 text-center text-[10px] tracking-wider placeholder-slate-400 font-bold"
-                    />
-                  </div>
-
-                  <button
-                    onClick={() => setShowServerInput(!showServerInput)}
-                    className={`p-1.5 rounded transition-all cursor-pointer ${
-                      customApiUrl.trim()
-                        ? "text-emerald-500 bg-emerald-500/10 hover:bg-emerald-500/20"
-                        : theme === "dark" ? "text-[#A69F94] hover:bg-white/5" : "text-[#8C857B] hover:bg-black/5"
-                    }`}
-                    title="Configure Sync Server URL (Useful for GitHub Pages)"
-                  >
-                    <Settings className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                {showServerInput && (
-                  <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded font-mono ${
-                    theme === "dark" ? "bg-[#1C1A17] text-[#FAF9F6] border border-[#3D3A37]" : "bg-white text-[#2D2926] border border-[#E5E2DA]"
-                  }`}>
-                    <span className="text-[9px] uppercase font-bold text-[#8C857B]">Server:</span>
-                    <input
-                      type="text"
-                      value={customApiUrl}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setCustomApiUrl(val);
-                        localStorage.setItem("tamil_trilogy_writer_api_url", val);
-                      }}
-                      placeholder="Default (Auto-Detect)"
-                      className="bg-transparent border-none outline-none text-[10px] w-44 placeholder-slate-400 font-mono"
-                    />
-                  </div>
-                )}
-
-                <button
-                  onClick={() => performCloudSyncUpload(true)}
-                  disabled={isSyncing || !syncKey.trim()}
-                  className={`px-3 py-1.5 rounded text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-40 flex items-center gap-1 ${
-                    theme === "dark" ? "bg-[#3D3A37] text-white hover:bg-[#55504B]" : "bg-white text-[#2D2926] hover:bg-[#FAF9F6] shadow-sm"
-                  }`}
-                  title="Save Manuscript to Cloud"
-                >
-                  <Save className="w-3 h-3" />
-                  <span>Upload</span>
-                </button>
-
-                <button
-                  onClick={performCloudSyncDownload}
-                  disabled={isSyncing || !syncKey.trim()}
-                  className={`px-3 py-1.5 rounded text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-40 flex items-center gap-1 ${
-                    theme === "dark" ? "bg-[#3D3A37] text-white hover:bg-[#55504B]" : "bg-white text-[#2D2926] hover:bg-[#FAF9F6] shadow-sm"
-                  }`}
-                  title="Download Manuscript from Cloud"
-                >
-                  <RefreshCw className={`w-3 h-3 ${isSyncing ? "animate-spin" : ""}`} />
-                  <span>Download</span>
-                </button>
-
-                {/* Sync Status Badge */}
-                <div className={`hidden md:flex items-center px-2 py-1 rounded text-[9px] font-bold uppercase tracking-wider gap-1.5 ${
-                  theme === "dark" ? "bg-[#1C1A17] text-[#A69F94]" : "bg-white text-[#8C857B] shadow-sm"
-                }`}>
-                  <span className={`w-1.5 h-1.5 rounded-full ${syncKey.trim() ? "bg-emerald-500" : "bg-amber-500"}`} />
-                  <span>{syncKey.trim() ? "Cloud Enabled" : "Offline"}</span>
-                </div>
-              </div>
-
-              {/* Compile Compilation Export */}
-              <button
-                onClick={downloadFullTrilogyCompiled}
-                className={`px-3 py-2 rounded text-[10px] font-bold uppercase tracking-widest transition-all flex items-center gap-1.5 cursor-pointer shadow-sm border ${
-                  theme === "dark" ? "bg-[#2D2926] border-[#3D3A37] text-white hover:bg-[#3D3A37]" : "bg-white border-[#E5E2DA] text-[#2D2926] hover:bg-[#FAF9F6]"
-                }`}
-                title="Download Compiled Novel Trilogy as Markdown (.md)"
-              >
-                <Download className="w-3.5 h-3.5 text-emerald-600" />
-                <span className="hidden md:inline">Compile Trilogy</span>
-              </button>
-            </div>
-          </header>
-
-          {/* Trilogy Book Selector Toolbar */}
-          <div className={`px-8 py-3 border-b flex flex-col md:flex-row md:items-center justify-between shrink-0 gap-3 transition-colors ${
-            theme === "dark" ? "bg-[#1A1816]/75 border-[#3D3A37]" : "bg-[#FAF9F6]/80 border-[#E5E2DA]"
-          }`}>
-            <div className="flex items-center gap-1 overflow-x-auto">
-              {trilogy.books.map((book) => {
-                const isActive = activeSelection.bookId === book.id;
-                const wCount = getBookWordCount(book);
-                return (
-                  <button
-                    key={book.id}
-                    onClick={() => handleBookChange(book.id)}
-                    className={`px-4 py-2 rounded text-[11px] font-bold uppercase tracking-wider transition-all whitespace-nowrap cursor-pointer flex items-center gap-2 border ${
-                      isActive
-                        ? theme === "dark"
-                          ? "bg-white text-[#2D2926] border-white shadow-sm"
-                          : "bg-[#2D2926] text-white border-[#2D2926] shadow-sm"
-                        : theme === "dark"
-                          ? "text-[#A69F94] border-transparent hover:text-white"
-                          : "text-[#8C857B] border-transparent hover:text-[#2D2926]"
-                    }`}
-                  >
-                    <BookOpen className="w-3 h-3" />
-                    <span className="font-tamil-sans">{book.title}</span>
-                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono font-bold ${
-                      isActive
-                        ? theme === "dark" ? "bg-black/10 text-[#2D2926]" : "bg-white/20 text-white"
-                        : theme === "dark" ? "bg-white/5 text-[#A69F94]" : "bg-[#F5F2EB] text-[#8C857B]"
-                    }`}>
-                      {wCount} words
+              {/* Editing Header */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-dashed border-[#8C857B]/30 gap-3 shrink-0">
+                <div className="flex flex-col flex-1 min-w-0">
+                  {activeScene && (
+                    <span className="font-serif italic text-xs text-[#8C857B] mb-1 block tracking-wide">
+                      {activeChapter?.title.split(":")[0]} &mdash; {activeScene?.title.split(":")[0]}
                     </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Global Statistics */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className={`flex items-center gap-3 text-[11px] font-medium px-3 py-1.5 rounded select-none ${
-                theme === "dark" ? "bg-white/5 text-[#FAF9F6]/80" : "bg-white text-[#8C857B]"
-              }`}>
-                <div className="flex items-center gap-1.5">
-                  <TrendingUp className="w-3.5 h-3.5 text-amber-600" />
-                  <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Trilogy Total:</span>
-                  <span className={`font-mono font-bold text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getTrilogyWordCount()} words</span>
-                </div>
-                {lastSynced && (
-                  <div className="hidden lg:flex items-center gap-1 opacity-60">
-                    <span>Sync:</span>
-                    <span className="font-mono">{new Date(lastSynced).toLocaleTimeString()}</span>
+                  )}
+                  <div className="flex items-center gap-2 w-full">
+                    <FileText className={`w-4 h-4 shrink-0 ${theme === "dark" ? "text-slate-500" : "text-[#8C857B]"}`} />
+                    <input
+                      type="text"
+                      value={activePage.title}
+                      onChange={(e) => {
+                        if (activeSelection.chapterId && activeSelection.sceneId) {
+                          handleRenamePage(activeSelection.chapterId, activeSelection.sceneId, activePage.id, e.target.value);
+                        }
+                      }}
+                      className={`font-serif font-light text-lg md:text-xl bg-transparent focus:outline-none border-b border-transparent focus:border-[#8C857B]/50 py-0.5 transition-all font-tamil-serif w-full ${
+                        theme === "dark" ? "text-white" : "text-[#2D2926]"
+                      }`}
+                      placeholder="Page Title"
+                    />
                   </div>
-                )}
+                </div>
+
+                {/* Transliteration state display and full page convert trigger */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => setTamilMode(!tamilMode)}
+                    className={`px-3 py-1 rounded-full text-[9px] font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all shadow-sm cursor-pointer border ${
+                      tamilMode
+                        ? "bg-emerald-600/10 text-emerald-600 border-emerald-600/30"
+                        : theme === "dark"
+                          ? "bg-white/5 text-[#A69F94] border-[#3D3A37]"
+                          : "bg-[#F5F2EB] text-[#8C857B] border-[#E5E2DA]"
+                    }`}
+                    title="Shortcut: Space convert enabled"
+                  >
+                    <span className={`w-1 h-1 rounded-full ${tamilMode ? "bg-emerald-500 animate-pulse" : "bg-slate-400"}`} />
+                    <span>{tamilMode ? "Tamil: ON" : "English"}</span>
+                  </button>
+
+                  <button
+                    onClick={convertEntirePageToTamil}
+                    className={`px-3 py-1 rounded-full text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer border ${
+                      theme === "dark"
+                        ? "bg-[#2D2926] hover:bg-[#3D3A37] text-white border-[#3D3A37]"
+                        : "bg-white hover:bg-[#FAF9F6] text-[#2D2926] border-[#E5E2DA]"
+                    }`}
+                    title="Convert pasted English text to Tamil phonetically"
+                  >
+                    Transliterate Page
+                  </button>
+                </div>
               </div>
 
-              {/* Mobile collapse arrow button */}
-              <button
-                onClick={() => setIsHeaderCollapsed(true)}
-                className={`md:hidden px-3 py-1.5 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition-all border w-full sm:w-auto justify-center ${
-                  theme === "dark"
-                    ? "bg-[#2D2926] border-[#3D3A37] text-[#A69F94] hover:text-white"
-                    : "bg-white border-[#E5E2DA] text-[#8C857B] hover:text-[#2D2926] shadow-sm"
-                }`}
-                title="Collapse Header Settings"
-              >
-                <span>Collapse Ribbon</span>
-                <ChevronUp className="w-3.5 h-3.5 animate-pulse" />
-              </button>
+              {/* Tiptap Rich Text Toolbar (Collapsible on Mobile) */}
+              {editor && (
+                <div className="flex flex-col gap-1.5 shrink-0">
+                  {/* Collapsed Compact State on Mobile */}
+                  {isToolbarCollapsed && (
+                    <div className={`md:hidden p-1.5 rounded border flex items-center justify-between transition-colors shadow-sm ${
+                      theme === "dark" ? "bg-[#2D2926]/90 border-[#3D3A37]" : "bg-[#FDFDFD] border-[#E5E2DA]"
+                    }`}>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Tamil:</span>
+                        <span className={`text-[9px] font-bold ${tamilMode ? "text-emerald-500" : "text-gray-400"}`}>
+                          {tamilMode ? "ON" : "OFF"}
+                        </span>
+                        <span className="text-[9px] text-gray-300">|</span>
+                        <span className="text-[9px] font-bold text-[#8C857B]">Size:</span>
+                        <span className="text-xs font-mono font-bold">{fontSize}px</span>
+                      </div>
+                      <button
+                        onClick={() => setIsToolbarCollapsed(false)}
+                        className={`px-2 py-1 rounded text-[9px] font-bold uppercase tracking-wider cursor-pointer border flex items-center gap-1 ${
+                          theme === "dark" 
+                            ? "bg-[#1C1A17] border-[#3D3A37] text-white hover:bg-white/5" 
+                            : "bg-white border-[#E5E2DA] text-[#2D2926] hover:bg-black/5"
+                        }`}
+                      >
+                        <span>Format Tools</span>
+                        <ChevronDown className="w-3 h-3 text-[#8C857B]" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Full Toolbar (hidden on mobile if collapsed) */}
+                  <div className={isToolbarCollapsed ? "hidden md:block" : "block"}>
+                    <div className={`p-1.5 rounded border flex flex-wrap gap-1.5 items-center justify-between transition-colors shadow-sm ${
+                      theme === "dark" ? "bg-[#2D2926]/90 border-[#3D3A37]" : "bg-[#FDFDFD] border-[#E5E2DA]"
+                    }`}>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          onClick={() => editor.chain().focus().toggleBold().run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive("bold")
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Bold (Ctrl+B)"
+                        >
+                          <Bold className="w-3.5 h-3.5" />
+                        </button>
+                        
+                        <button
+                          onClick={() => editor.chain().focus().toggleItalic().run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive("italic")
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Italic (Ctrl+I)"
+                        >
+                          <Italic className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          onClick={() => editor.chain().focus().toggleUnderline().run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive("underline")
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Underline (Ctrl+U)"
+                        >
+                          <Underline className="w-3.5 h-3.5" />
+                        </button>
+
+                        <div className={`w-px h-4 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
+
+                        <button
+                          onClick={() => editor.chain().focus().setTextAlign("left").run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive({ textAlign: "left" })
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Align Left"
+                        >
+                          <AlignLeft className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          onClick={() => editor.chain().focus().setTextAlign("center").run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive({ textAlign: "center" })
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Align Center"
+                        >
+                          <AlignCenter className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          onClick={() => editor.chain().focus().setTextAlign("right").run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive({ textAlign: "right" })
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Align Right"
+                        >
+                          <AlignRight className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          onClick={() => editor.chain().focus().setTextAlign("justify").run()}
+                          className={`p-1 rounded transition-all cursor-pointer ${
+                            editor.isActive({ textAlign: "justify" })
+                              ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
+                              : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
+                          }`}
+                          title="Align Justify"
+                        >
+                          <AlignJustify className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {/* Align formatting collapse button on mobile */}
+                      {!isToolbarCollapsed && (
+                        <button
+                          onClick={() => setIsToolbarCollapsed(true)}
+                          className="md:hidden p-1 rounded hover:bg-black/5 text-gray-400 cursor-pointer"
+                        >
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Physical A4 Sheet Container */}
+              <div className={`flex-1 min-h-[300px] border relative transition-all duration-300 p-1 sm:p-8 md:p-12 font-serif select-text ${getCanvasBgClass()}`}>
+                <div 
+                  className={`prose max-w-none focus:outline-none h-full overflow-y-auto ${getTextAreaFontClass()}`}
+                  style={{ 
+                    fontSize: `${fontSize}px`, 
+                    lineHeight: lineSpacing 
+                  }}
+                >
+                  <EditorContent editor={editor} className="tiptap-page h-full min-h-[350px]" />
+                </div>
+              </div>
+
+              {/* Page Character Counter/Stats Row */}
+              <div className="flex items-center justify-between text-[11px] text-[#8C857B] select-none">
+                <div>
+                  <span>Page words: </span>
+                  <span className="font-mono font-bold">{getWordCount(editor ? editor.getHTML() : "")}</span>
+                </div>
+                <div className="flex gap-4">
+                  <button
+                    onClick={downloadPageAsWord}
+                    className="hover:underline cursor-pointer flex items-center gap-1"
+                    title="Export current page to MS Word"
+                  >
+                    <Download className="w-3 h-3 text-indigo-500" />
+                    <span>Word (.docx)</span>
+                  </button>
+                  <button
+                    onClick={downloadPageAsPDF}
+                    className="hover:underline cursor-pointer flex items-center gap-1"
+                    title="Export current page to PDF"
+                  >
+                    <Download className="w-3 h-3 text-rose-500" />
+                    <span>PDF (.pdf)</span>
+                  </button>
+                </div>
+              </div>
+
             </div>
-          </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center py-20 px-6 text-center">
+              <BookOpen className={`w-12 h-12 mb-4 stroke-[1.2] ${theme === "dark" ? "text-slate-600" : "text-[#A69F94]"}`} />
+              <h3 className="font-serif italic font-bold text-base mb-2">No Page Selected</h3>
+              <p className="text-xs text-gray-500 max-w-sm mb-6 leading-relaxed font-tamil-sans">
+                எழுதுவதற்கு இடதுபுறம் உள்ள ஆவணப் பகுதியில் பக்கத்தைத் (Page) தேர்வு செய்யவும் அல்லது புதிய பக்கத்தை உருவாக்கவும்.
+              </p>
+              {activeBook.chapters.length > 0 ? (
+                <div className="flex flex-col gap-2 w-full max-w-xs">
+                  <p className="text-[10px] font-bold uppercase text-[#8C857B] tracking-wider mb-1">Create scene inside chapter:</p>
+                  <div className="flex flex-wrap gap-1.5 justify-center">
+                    {activeBook.chapters.map((ch) => (
+                      <button
+                        key={ch.id}
+                        onClick={() => {
+                          handleAddScene(ch.id);
+                        }}
+                        className={`px-3 py-1.5 border border-dashed rounded text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                          theme === "dark"
+                            ? "border-[#FAF9F6]/20 hover:bg-[#FAF9F6]/5 text-[#FAF9F6]"
+                            : "border-[#8C857B] hover:bg-[#FAF9F6] text-[#2D2926]"
+                        }`}
+                      >
+                        + Scene in {ch.title.split(":")[0]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <button
+                  onClick={handleAddChapter}
+                  className="px-6 py-2.5 bg-[#2D2926] hover:bg-[#3D3A37] text-white text-xs font-bold uppercase tracking-widest shadow transition-all cursor-pointer"
+                >
+                  Create Chapter 1
+                </button>
+              )}
+            </div>
+          )}
         </div>
-      </div>
 
-      {/* Main Workspace Layout */}
-      <main className="flex-1 flex overflow-hidden relative">
-        
-        {/* Outliner Sidebar (Trilogy Manuscript Tree) */}
-        {showTreeSidebar && !isFocusMode && (
-          <aside className={`w-72 shrink-0 h-full flex flex-col z-10 transition-colors border-r ${
-            theme === "dark" ? "border-[#3D3A37]" : "border-[#E5E2DA]"
-          }`}>
-            <TrilogyTree
-              activeBook={activeBook}
-              activeSelection={activeSelection}
-              onSelect={(sel) => setActiveSelection((prev) => ({ ...prev, ...sel }))}
-              onAddChapter={handleAddChapter}
-              onRenameChapter={handleRenameChapter}
-              onDeleteChapter={handleDeleteChapter}
-              onAddScene={handleAddScene}
-              onRenameScene={handleRenameScene}
-              onDeleteScene={handleDeleteScene}
-              onAddPage={handleAddPage}
-              onRenamePage={handleRenamePage}
-              onDeletePage={handleDeletePage}
-              theme={theme}
-            />
-          </aside>
-        )}
-
-        {/* Editor Central Canvas */}
-        <section className={`flex-1 flex flex-col h-full overflow-hidden ${getThemeClass()} transition-all duration-200`}>
-          
-          {/* Active Breadcrumb / Status Row */}
-          <div className="px-4 py-2.5 border-b flex items-center justify-between text-xs shrink-0 bg-black/10">
-            <div className="flex items-center gap-1.5 overflow-hidden">
-              <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 bg-slate-800/40 text-indigo-300 rounded border border-slate-800">
-                Active Node
-              </span>
-              <div className="flex items-center gap-1 text-slate-400 text-[11px] truncate">
-                <span className="font-tamil-sans font-medium text-slate-300">{activeBook.title.split(":")[0]}</span>
-                {activeChapter && (
-                  <>
-                    <span>/</span>
-                    <span className="font-tamil-sans truncate text-slate-300">{activeChapter.title.split(":")[0]}</span>
-                  </>
-                )}
-                {activeScene && (
-                  <>
-                    <span>/</span>
-                    <span className="font-tamil-sans truncate text-slate-300">{activeScene.title.split(":")[0]}</span>
-                  </>
-                )}
-                {activePage && (
-                  <>
-                    <span>/</span>
-                    <span className="font-tamil-sans font-bold text-indigo-400 truncate">{activePage.title}</span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Sidebar toggle and focus triggers */}
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                onClick={() => setShowTreeSidebar(!showTreeSidebar)}
-                disabled={isFocusMode}
-                className="p-1.5 hover:bg-black/20 rounded text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[11px] font-medium flex items-center gap-1 disabled:opacity-40"
-                title="Toggle Left Outliner Sidebar"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>{showTreeSidebar ? "Hide Outliner" : "Show Outliner"}</span>
-              </button>
-
-              <button
-                onClick={() => setIsFocusMode(!isFocusMode)}
-                className="p-1.5 hover:bg-black/20 rounded text-slate-400 hover:text-slate-200 transition-colors cursor-pointer text-[11px] font-medium flex items-center gap-1"
-                title="Toggle Focus Writing Mode (Distraction-Free)"
-              >
-                {isFocusMode ? (
-                  <>
-                    <Minimize2 className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Exit Focus</span>
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Focus Mode</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Sync status alert / diagnostics box */}
-          {(syncError || syncSuccessMessage) && (
-            <div className={`mx-6 mt-4 p-3 rounded-lg text-xs flex justify-between items-center shrink-0 border ${
-              syncError 
-                ? "bg-rose-950/20 text-rose-300 border-rose-900/60" 
-                : "bg-emerald-950/20 text-emerald-300 border-emerald-900/60"
+        {/* Editorial Mobile Collapse Footer Trigger (if collapsed) */}
+        <div className="flex flex-col shrink-0">
+          {isFooterCollapsed && (
+            <div className={`border-t flex items-center justify-between px-4 py-2 text-xs transition-colors select-none ${
+              theme === "dark" ? "bg-[#2D2926] text-[#A69F94] border-[#3D3A37]" : "bg-[#F5F2EB] text-[#2D2926] border-[#E5E2DA]"
             }`}>
-              <div className="flex items-center gap-2">
-                <CloudLightning className="w-4 h-4" />
-                <span>{syncError || syncSuccessMessage}</span>
+              <div className="flex items-center gap-1.5">
+                <Type className="w-3.5 h-3.5 opacity-60" />
+                <span className="font-bold uppercase tracking-widest text-[9px] text-[#8C857B]">Style:</span>
+                <span className={`text-[10px] font-bold uppercase ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>
+                  {theme} &middot; {fontStyle} &middot; {fontSize}px
+                </span>
               </div>
-              <button 
-                onClick={() => { setSyncError(null); setSyncSuccessMessage(null); }}
-                className="font-bold underline hover:no-underline ml-4 cursor-pointer"
+              <button
+                onClick={() => setIsFooterCollapsed(false)}
+                className={`px-2.5 py-1.5 rounded text-[9px] font-bold uppercase tracking-wider cursor-pointer border flex items-center gap-1 bg-white hover:bg-gray-50 text-[#2D2926] shadow-sm ${
+                  theme === "dark" ? "bg-[#1C1A17] border-[#3D3A37] text-white hover:bg-white/5" : ""
+                }`}
               >
-                Dismiss
+                <span>Footer Controls</span>
+                <ChevronUp className="w-3 h-3 text-[#8C857B] animate-bounce" />
               </button>
             </div>
           )}
 
-          {/* Main Writing Canvas Workspace */}
-          <div className="flex-1 overflow-y-auto p-6 md:p-8 lg:p-12 flex justify-center">
-            {activePage ? (
-              <div className="w-full max-w-3xl flex flex-col h-full space-y-5">
-                
-                {/* Editing Header */}
-                <div className="flex flex-col md:flex-row md:items-center justify-between pb-4 border-b border-dashed border-[#8C857B]/30 gap-4 shrink-0">
-                  <div className="flex flex-col flex-1 min-w-0">
-                    {activeScene && (
-                      <span className="font-serif italic text-xs text-[#8C857B] mb-1.5 block tracking-wide">
-                        {activeChapter?.title.split(":")[0]} &mdash; {activeScene?.title.split(":")[0]}
-                      </span>
-                    )}
-                    <div className="flex items-center gap-2 w-full">
-                      <FileText className={`w-4 h-4 shrink-0 ${theme === "dark" ? "text-slate-500" : "text-[#8C857B]"}`} />
-                      <input
-                        type="text"
-                        value={activePage.title}
-                        onChange={(e) => {
-                          if (activeSelection.chapterId && activeSelection.sceneId) {
-                            handleRenamePage(activeSelection.chapterId, activeSelection.sceneId, activePage.id, e.target.value);
-                          }
-                        }}
-                        className={`font-serif font-light text-xl md:text-2xl bg-transparent focus:outline-none border-b border-transparent focus:border-[#8C857B]/50 py-0.5 transition-all font-tamil-serif w-full ${
-                          theme === "dark" ? "text-white" : "text-[#2D2926]"
-                        }`}
-                        placeholder="Page Title"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Transliteration state display and full page convert trigger */}
-                  <div className="flex items-center gap-2 shrink-0">
-                    {/* Tamil Transliteration toggle pill */}
-                    <button
-                      onClick={() => setTamilMode(!tamilMode)}
-                      className={`px-3 py-1.5 rounded-full text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all shadow-sm cursor-pointer border ${
-                        tamilMode
-                          ? "bg-emerald-600/10 text-emerald-600 border-emerald-600/30"
-                          : theme === "dark"
-                            ? "bg-white/5 text-[#A69F94] border-[#3D3A37]"
-                            : "bg-[#F5F2EB] text-[#8C857B] border-[#E5E2DA]"
-                      }`}
-                      title="Shortcut: Space convert enabled"
-                    >
-                      <span className={`w-1.5 h-1.5 rounded-full ${tamilMode ? "bg-emerald-500 animate-pulse" : "bg-slate-400"}`} />
-                      <span>{tamilMode ? "Tamil Translit: ON" : "English Mode"}</span>
-                    </button>
-
-                    <button
-                      onClick={convertEntirePageToTamil}
-                      className={`px-3 py-1.5 rounded-full text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer border ${
-                        theme === "dark"
-                          ? "bg-[#2D2926] hover:bg-[#3D3A37] text-white border-[#3D3A37]"
-                          : "bg-white hover:bg-[#FAF9F6] text-[#2D2926] border-[#E5E2DA]"
-                      }`}
-                      title="Convert pasted English text to Tamil phonetically"
-                    >
-                      Transliterate Page
-                    </button>
-                  </div>
+          {/* Full Footer Toolbar (shown on desktop or if not collapsed on mobile) */}
+          {!isFooterCollapsed && (
+            <footer className={`min-h-11 h-auto md:h-11 border-t flex flex-col md:flex-row md:items-center justify-between px-6 py-2 text-xs shrink-0 select-none transition-colors gap-2 ${
+              theme === "dark" ? "bg-[#2D2926] text-[#A69F94] border-[#3D3A37]" : "bg-[#F5F2EB] text-[#2D2926] border-[#E5E2DA]"
+            }`}>
+              
+              {/* Left footer details */}
+              <div className="flex items-center gap-2 justify-between w-full md:w-auto">
+                <div className="flex items-center gap-2">
+                  <span className={`font-bold uppercase tracking-widest text-[9px] ${
+                    theme === "dark" ? "text-[#A69F94]" : "text-[#8C857B]"
+                  }`}>Theme Style:</span>
+                  <span className="font-bold uppercase text-[10px] text-amber-500">{theme} theme</span>
                 </div>
 
-                {/* Tiptap Rich Text Toolbar (Collapsible on Mobile) */}
-                {editor && (
-                  <div className="flex flex-col gap-1.5 shrink-0">
-                    {/* Collapsed Compact State on Mobile */}
-                    {isToolbarCollapsed && (
-                      <div className={`md:hidden p-2 rounded border flex items-center justify-between transition-colors shadow-sm ${
-                        theme === "dark" ? "bg-[#2D2926]/90 border-[#3D3A37]" : "bg-[#FDFDFD] border-[#E5E2DA]"
-                      }`}>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#8C857B]">Tamil:</span>
-                          <span className={`text-[10px] font-bold ${tamilMode ? "text-emerald-500" : "text-gray-400"}`}>
-                            {tamilMode ? "ON" : "OFF"}
-                          </span>
-                          <span className="text-[10px] text-gray-300">|</span>
-                          <span className="text-[10px] font-bold text-[#8C857B]">Size:</span>
-                          <span className="text-xs font-mono font-bold">{fontSize}px</span>
-                        </div>
-                        <button
-                          onClick={() => setIsToolbarCollapsed(false)}
-                          className={`px-2.5 py-1.5 rounded text-[10px] font-bold uppercase tracking-wider cursor-pointer border flex items-center gap-1.5 ${
-                            theme === "dark" 
-                              ? "bg-[#1C1A17] border-[#3D3A37] text-white hover:bg-white/5" 
-                              : "bg-white border-[#E5E2DA] text-[#2D2926] hover:bg-black/5"
-                          }`}
-                        >
-                          <span>Format Tools</span>
-                          <ChevronDown className="w-3.5 h-3.5 animate-bounce" />
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Full Toolbar (hidden on mobile if collapsed) */}
-                    <div className={isToolbarCollapsed ? "hidden md:block" : "block"}>
-                      <div className={`p-2 rounded border flex flex-wrap gap-2 items-center justify-between transition-colors shadow-sm ${
-                        theme === "dark" ? "bg-[#2D2926]/90 border-[#3D3A37]" : "bg-[#FDFDFD] border-[#E5E2DA]"
-                      }`}>
-                        <div className="flex flex-wrap items-center gap-1">
-                          {/* Bold button */}
-                          <button
-                            onClick={() => editor.chain().focus().toggleBold().run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive("bold")
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Bold (Ctrl+B)"
-                          >
-                            <Bold className="w-4 h-4" />
-                          </button>
-                          
-                          {/* Italic button */}
-                          <button
-                            onClick={() => editor.chain().focus().toggleItalic().run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive("italic")
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Italic (Ctrl+I)"
-                          >
-                            <Italic className="w-4 h-4" />
-                          </button>
-
-                          {/* Underline button */}
-                          <button
-                            onClick={() => editor.chain().focus().toggleUnderline().run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive("underline")
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Underline (Ctrl+U)"
-                          >
-                            <Underline className="w-4 h-4" />
-                          </button>
-
-                          <div className={`w-px h-5 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
-
-                          {/* Align Left */}
-                          <button
-                            onClick={() => editor.chain().focus().setTextAlign("left").run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive({ textAlign: "left" })
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Align Left"
-                          >
-                            <AlignLeft className="w-4 h-4" />
-                          </button>
-
-                          {/* Align Center */}
-                          <button
-                            onClick={() => editor.chain().focus().setTextAlign("center").run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive({ textAlign: "center" })
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Align Center"
-                          >
-                            <AlignCenter className="w-4 h-4" />
-                          </button>
-
-                          {/* Align Right */}
-                          <button
-                            onClick={() => editor.chain().focus().setTextAlign("right").run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive({ textAlign: "right" })
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Align Right"
-                          >
-                            <AlignRight className="w-4 h-4" />
-                          </button>
-
-                          {/* Align Justify */}
-                          <button
-                            onClick={() => editor.chain().focus().setTextAlign("justify").run()}
-                            className={`p-1.5 rounded transition-all cursor-pointer ${
-                              editor.isActive({ textAlign: "justify" })
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Align Justify"
-                          >
-                            <AlignJustify className="w-4 h-4" />
-                          </button>
-
-                          <div className={`w-px h-5 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
-
-                          {/* Heading 1 */}
-                          <button
-                            onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
-                            className={`px-2 py-1 rounded text-xs font-bold transition-all cursor-pointer ${
-                              editor.isActive("heading", { level: 1 })
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Heading 1"
-                          >
-                            H1
-                          </button>
-
-                          {/* Heading 2 */}
-                          <button
-                            onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
-                            className={`px-2 py-1 rounded text-xs font-bold transition-all cursor-pointer ${
-                              editor.isActive("heading", { level: 2 })
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Heading 2"
-                          >
-                            H2
-                          </button>
-
-                          {/* Paragraph */}
-                          <button
-                            onClick={() => editor.chain().focus().setParagraph().run()}
-                            className={`px-2 py-1 rounded text-xs font-bold transition-all cursor-pointer ${
-                              editor.isActive("paragraph")
-                                ? theme === "dark" ? "bg-white text-black" : "bg-black text-white"
-                                : theme === "dark" ? "text-white/70 hover:bg-white/5" : "text-[#2D2926] hover:bg-black/5"
-                            }`}
-                            title="Paragraph Text"
-                          >
-                            P
-                          </button>
-
-                          <div className={`w-px h-5 mx-1 ${theme === "dark" ? "bg-[#3D3A37]" : "bg-gray-200"}`} />
-
-                          {/* Font Size Select */}
-                          <div className="flex items-center gap-1">
-                            <span className="text-[9px] uppercase tracking-wider text-[#8C857B] font-bold">Font:</span>
-                            <select
-                              value={fontSize}
-                              onChange={(e) => setFontSize(parseInt(e.target.value, 10))}
-                              className={`text-xs rounded border px-1.5 py-0.5 focus:outline-none cursor-pointer ${
-                                theme === "dark"
-                                  ? "bg-[#1C1A17] border-[#3D3A37] text-white"
-                                  : "bg-white border-[#E5E2DA] text-[#2D2926]"
-                              }`}
-                            >
-                              <option value="14">14px</option>
-                              <option value="16">16px</option>
-                              <option value="18">18px</option>
-                              <option value="20">20px</option>
-                              <option value="22">22px</option>
-                              <option value="24">24px</option>
-                              <option value="26">26px</option>
-                              <option value="28">28px</option>
-                            </select>
-                          </div>
-
-                          {/* Line Spacing Select */}
-                          <div className="flex items-center gap-1">
-                            <span className="text-[9px] uppercase tracking-wider text-[#8C857B] font-bold">Spacing:</span>
-                            <select
-                              value={lineSpacing}
-                              onChange={(e) => setLineSpacing(e.target.value)}
-                              className={`text-xs rounded border px-1.5 py-0.5 focus:outline-none cursor-pointer ${
-                                theme === "dark"
-                                  ? "bg-[#1C1A17] border-[#3D3A37] text-white"
-                                  : "bg-white border-[#E5E2DA] text-[#2D2926]"
-                              }`}
-                            >
-                              <option value="1.0">Single (1.0)</option>
-                              <option value="1.15">1.15</option>
-                              <option value="1.3">1.3</option>
-                              <option value="1.5">1.5</option>
-                              <option value="1.65">1.65</option>
-                              <option value="1.8">1.8 (Novel)</option>
-                              <option value="2.0">Double (2.0)</option>
-                            </select>
-                          </div>
-
-                          {/* Lines/Page Select */}
-                          <div className="flex items-center gap-1">
-                            <span className="text-[9px] uppercase tracking-wider text-[#8C857B] font-bold">Lines/Pg:</span>
-                            <select
-                              value={linesPerPage}
-                              onChange={(e) => {
-                                setLinesPerPage(parseInt(e.target.value, 10));
-                                setAutoAdjustLines(false);
-                              }}
-                              className={`text-xs rounded border px-1.5 py-0.5 focus:outline-none cursor-pointer ${
-                                theme === "dark"
-                                  ? "bg-[#1C1A17] border-[#3D3A37] text-white"
-                                  : "bg-white border-[#E5E2DA] text-[#2D2926]"
-                              }`}
-                            >
-                              <option value="30">30 lines</option>
-                              <option value="32">32 lines</option>
-                              <option value="35">35 lines</option>
-                              <option value="38">38 lines</option>
-                              <option value="40">40 lines</option>
-                            </select>
-                            <button
-                              onClick={() => setAutoAdjustLines(!autoAdjustLines)}
-                              className={`px-1 py-0.5 rounded text-[8px] font-bold uppercase transition-all cursor-pointer ${
-                                autoAdjustLines
-                                  ? "bg-emerald-500/10 text-emerald-500 border border-emerald-500/20"
-                                  : "bg-slate-500/10 text-slate-500 border border-slate-500/20"
-                              }`}
-                              title="Auto-adjust lines limit on font size or spacing changes"
-                            >
-                              {autoAdjustLines ? "Auto" : "Manual"}
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Single-Page Page level export functions */}
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            onClick={downloadPageAsWord}
-                            className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors ${
-                              theme === "dark" 
-                                ? "bg-sky-950/40 text-sky-300 border border-sky-900/40 hover:bg-sky-900/40" 
-                                : "bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100"
-                            }`}
-                            title="Save active A4 page as MS Word Document (.docx)"
-                          >
-                            <span>Word</span>
-                          </button>
-
-                          <button
-                            onClick={downloadPageAsPDF}
-                            className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors ${
-                              theme === "dark" 
-                                ? "bg-rose-950/40 text-rose-300 border border-rose-900/40 hover:bg-rose-900/40" 
-                                : "bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
-                            }`}
-                            title="Save active A4 page as PDF (.pdf)"
-                          >
-                            <span>PDF</span>
-                          </button>
-
-                          <button
-                            onClick={downloadPageAsText}
-                            className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors ${
-                              theme === "dark" 
-                                ? "bg-slate-800 text-slate-300 hover:bg-slate-700" 
-                                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                            }`}
-                            title="Save active A4 page as plain text (.txt)"
-                          >
-                            <span>Text</span>
-                          </button>
-
-                          {/* Mobile collapse arrow button */}
-                          {!isToolbarCollapsed && (
-                            <button
-                              onClick={() => setIsToolbarCollapsed(true)}
-                              className={`md:hidden px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-colors border ${
-                                theme === "dark" 
-                                  ? "bg-slate-800 text-slate-300 border-[#3D3A37] hover:bg-slate-700" 
-                                  : "bg-slate-100 text-slate-700 border-[#E5E2DA] hover:bg-slate-200"
-                              }`}
-                              title="Collapse Toolbar"
-                            >
-                              <span>Collapse</span>
-                              <ChevronUp className="w-3.5 h-3.5 animate-pulse" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* A4 Paper Canvas */}
-                <div className="overflow-x-auto w-full flex justify-center py-2">
-                  <div 
-                    className={`tiptap-page relative flex flex-col transition-all duration-200 ${getTextAreaFontClass()}`}
-                    style={{ lineHeight: lineSpacing }}
-                    data-page-number={activeBook.chapters
-                      .find((c) => c.id === activeSelection.chapterId)
-                      ?.scenes.find((s) => s.id === activeSelection.sceneId)
-                      ?.pages.findIndex((p) => p.id === activePage.id)! + 1 || 1
-                    }
-                  >
-                    <EditorContent 
-                      editor={editor} 
-                      className={`flex-1 w-full outline-none focus:outline-none writing-canvas ${
-                        theme === "dark" ? "text-[#FAF9F6]" : "text-[#2D2926]"
-                      }`}
-                      style={{ fontSize: `${fontSize}px` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Floating Action / Metadata stats bar */}
-                <div className={`mt-2 pt-4 border-t flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 select-none ${
-                  theme === "dark" ? "border-[#3D3A37] text-[#A69F94]" : "border-[#E5E2DA] text-[#8C857B]"
-                }`}>
-                  <div className="flex items-center gap-4">
-                    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/5 ${
-                      theme === "dark" ? "bg-white/5 text-white" : "bg-[#FAF9F6] text-[#2D2926]"
-                    }`}>
-                      <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Page Words:</span>
-                      <span className="font-mono font-bold text-sm">{activePage.wordCount}</span>
-                    </div>
-                    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/5 ${
-                      theme === "dark" ? "bg-white/5 text-white" : "bg-[#FAF9F6] text-[#2D2926]"
-                    }`}>
-                      <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Page Chars:</span>
-                      <span className="font-mono font-bold text-sm">{(activePage.content || "").replace(/<[^>]*>/g, "").length}/4098</span>
-                    </div>
-                    {activeScene && (
-                      <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5">
-                        <span className="text-[9px] font-bold uppercase tracking-wider">Scene:</span>
-                        <span className={`font-mono text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getSceneWordCount(activeScene)}</span>
-                      </div>
-                    )}
-                    {activeChapter && (
-                      <div className="hidden md:flex items-center gap-1.5 px-2 py-0.5">
-                        <span className="text-[9px] font-bold uppercase tracking-wider">Chapter:</span>
-                        <span className={`font-mono text-xs ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>{getChapterWordCount(activeChapter)}</span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-3">
-                    <span className={`font-mono text-[10px] tracking-tight px-2 py-1 rounded ${
-                      theme === "dark" ? "bg-white/5" : "bg-[#FAF9F6]"
-                    }`}>
-                      Est. Reading: {Math.max(1, Math.ceil(activePage.wordCount / 200))} min
-                    </span>
-                  </div>
-                </div>
-
-              </div>
-            ) : (
-              <div className={`flex flex-col items-center justify-center py-24 px-6 text-center max-w-md w-full h-full my-auto ${
-                theme === "dark" ? "text-[#FAF9F6]/60" : "text-[#8C857B]"
-              }`}>
-                <FileText className={`w-12 h-12 mb-4 stroke-[1.5] ${theme === "dark" ? "text-[#3D3A37]" : "text-[#E5E2DA]"}`} />
-                <h3 className={`font-serif italic font-semibold text-xl mb-2 ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>No active page selected</h3>
-                <p className={`text-xs mb-8 leading-relaxed ${theme === "dark" ? "text-[#A69F94]" : "text-[#8C857B]"}`}>
-                  Select an existing page from the Manuscript on the left, or create a new chapter to begin drafting.
-                </p>
-                {activeBook.chapters.length > 0 ? (
-                  <div className="space-y-3 w-full">
-                    <p className="text-[10px] font-bold uppercase tracking-widest">Add scenes/pages to write:</p>
-                    <div className="flex flex-wrap gap-2 justify-center">
-                      {activeBook.chapters.map((ch) => (
-                        <button
-                          key={ch.id}
-                          onClick={() => {
-                            handleAddScene(ch.id);
-                          }}
-                          className={`px-3 py-1.5 border border-dashed rounded text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                            theme === "dark"
-                              ? "border-[#FAF9F6]/20 hover:bg-[#FAF9F6]/5 text-[#FAF9F6]"
-                              : "border-[#8C857B] hover:bg-[#FAF9F6] text-[#2D2926]"
-                          }`}
-                        >
-                          + Scene in {ch.title.split(":")[0]}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    onClick={handleAddChapter}
-                    className="px-6 py-2.5 bg-[#2D2926] hover:bg-[#3D3A37] text-white text-xs font-bold uppercase tracking-widest shadow transition-all cursor-pointer"
-                  >
-                    Create Chapter 1
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Editorial Footer / Toolbar (Collapsible on Mobile) */}
-          <div className="flex flex-col shrink-0">
-            {/* Collapsed Compact State on Mobile */}
-            {isFooterCollapsed && (
-              <div className={`md:hidden border-t flex items-center justify-between px-4 py-2 text-xs transition-colors select-none ${
-                theme === "dark" ? "bg-[#2D2926] text-[#A69F94] border-[#3D3A37]" : "bg-[#F5F2EB] text-[#2D2926] border-[#E5E2DA]"
-              }`}>
-                <div className="flex items-center gap-1.5">
-                  <Type className="w-3.5 h-3.5 opacity-60" />
-                  <span className="font-bold uppercase tracking-widest text-[9px] text-[#8C857B]">Style:</span>
-                  <span className={`text-[10px] font-bold uppercase ${theme === "dark" ? "text-white" : "text-[#2D2926]"}`}>
-                    {theme} &middot; {fontStyle} &middot; {fontSize}px
-                  </span>
-                </div>
                 <button
-                  onClick={() => setIsFooterCollapsed(false)}
-                  className={`px-2.5 py-1.5 rounded text-[9px] font-bold uppercase tracking-wider cursor-pointer border flex items-center gap-1 bg-white hover:bg-gray-50 text-[#2D2926] shadow-sm ${
-                    theme === "dark" ? "bg-[#1C1A17] border-[#3D3A37] text-white hover:bg-white/5" : ""
+                  onClick={() => setIsFooterCollapsed(true)}
+                  className={`md:hidden px-2.5 py-1 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-all border ${
+                    theme === "dark"
+                      ? "bg-white/5 border-[#3D3A37] text-white"
+                      : "bg-white border-[#E5E2DA] text-[#2D2926] shadow-sm hover:bg-gray-50"
                   }`}
                 >
-                  <span>Footer Controls</span>
-                  <ChevronUp className="w-3 h-3 text-[#8C857B] animate-bounce" />
+                  <span>Collapse</span>
+                  <ChevronDown className="w-3 h-3 text-[#8C857B]" />
                 </button>
               </div>
-            )}
 
-            {/* Full Footer */}
-            <div className={isFooterCollapsed ? "hidden md:block" : "block"}>
-              <footer className={`min-h-12 h-auto md:h-12 border-t flex flex-col md:flex-row md:items-center justify-between px-8 py-3 text-xs shrink-0 select-none transition-colors gap-3 ${
-                theme === "dark" ? "bg-[#2D2926] text-[#A69F94] border-[#3D3A37]" : "bg-[#F5F2EB] text-[#2D2926] border-[#E5E2DA]"
-              }`}>
-                
-                {/* Visual themes picker */}
-                <div className="flex items-center gap-2 justify-between w-full md:w-auto">
-                  <div className="flex items-center gap-2">
-                    <span className={`font-bold uppercase tracking-widest text-[9px] ${
-                      theme === "dark" ? "text-[#A69F94]" : "text-[#8C857B]"
-                    }`}>Theme:</span>
-                    <div className={`flex items-center gap-1 p-0.5 rounded border ${
-                      theme === "dark" ? "bg-[#1C1A17] border-[#3D3A37]" : "bg-white border-[#E5E2DA]"
-                    }`}>
-                      <button
-                        onClick={() => setTheme("midnight")}
-                        className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                          theme === "midnight"
-                            ? "bg-[#2D2926] text-white"
-                            : "text-[#8C857B] hover:text-[#2D2926]"
-                        }`}
-                      >
-                        Paper
-                      </button>
-                      <button
-                        onClick={() => setTheme("ivory")}
-                        className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                          theme === "ivory"
-                            ? "bg-[#2D2926] text-white"
-                            : "text-[#8C857B] hover:text-[#2D2926]"
-                        }`}
-                      >
-                        Cream
-                      </button>
-                      <button
-                        onClick={() => setTheme("dark")}
-                        className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                          theme === "dark"
-                            ? "bg-white text-[#2D2926]"
-                            : "text-[#8C857B] hover:text-[#2D2926]"
-                        }`}
-                      >
-                        Ink
-                      </button>
-                      <button
-                        onClick={() => setTheme("slate")}
-                        className={`px-2.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                          theme === "slate"
-                            ? "bg-[#2D2926] text-white"
-                            : "text-[#8C857B] hover:text-[#2D2926]"
-                        }`}
-                      >
-                        Minimal
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Mobile collapse arrow button inside full footer */}
-                  {!isFooterCollapsed && (
-                    <button
-                      onClick={() => setIsFooterCollapsed(true)}
-                      className={`md:hidden px-2.5 py-1 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-all border ${
-                        theme === "dark"
-                          ? "bg-white/5 border-[#3D3A37] text-white"
-                          : "bg-white border-[#E5E2DA] text-[#2D2926] shadow-sm hover:bg-gray-50"
-                      }`}
-                    >
-                      <span>Collapse</span>
-                      <ChevronDown className="w-3 h-3 text-[#8C857B]" />
-                    </button>
-                  )}
+              {/* Right typography / cheat details */}
+              <div className="flex flex-wrap items-center gap-3 md:gap-5 justify-between md:justify-end w-full md:w-auto">
+                <div className="flex items-center gap-1.5">
+                  <Type className="w-3.5 h-3.5 opacity-60" />
+                  <span className="font-bold uppercase tracking-wider text-[9px]">
+                    Style: {fontStyle === "serif" ? "Tamil Serif" : "Tamil Sans"}
+                  </span>
                 </div>
 
-                {/* Typography Controls & Helper Toggle */}
-                <div className="flex flex-wrap items-center gap-4 md:gap-6 justify-between md:justify-end w-full md:w-auto">
-                  
-                  {/* Serif vs Sans Serif Font style */}
-                  <div className="flex items-center gap-1.5">
-                    <Type className="w-3.5 h-3.5 opacity-60" />
-                    <button
-                      onClick={() => setFontStyle(fontStyle === "serif" ? "sans" : "serif")}
-                      className={`font-bold uppercase tracking-wider text-[9px] hover:underline cursor-pointer ${
-                        theme === "dark" ? "text-white hover:text-white" : "text-[#2D2926] hover:text-black"
-                      }`}
-                    >
-                      {fontStyle === "serif" ? "Type: Serif" : "Type: Sans"}
-                    </button>
-                  </div>
-
-                  {/* Slider Font Size */}
-                  <div className="flex items-center gap-2">
-                    <span className={`font-bold uppercase tracking-widest text-[9px] ${
-                      theme === "dark" ? "text-[#A69F94]" : "text-[#8C857B]"
-                    }`}>Size:</span>
-                    <input
-                      type="range"
-                      min="14"
-                      max="30"
-                      value={fontSize}
-                      onChange={(e) => setFontSize(parseInt(e.target.value, 10))}
-                      className="w-16 md:w-24 accent-current h-0.5 bg-black/10 rounded cursor-pointer"
-                    />
-                    <span className="font-mono text-[10px] font-bold w-6">{fontSize}px</span>
-                  </div>
-
-                  {/* Typing Guide Button */}
-                  <button
-                    onClick={() => setShowCheatSheet(!showCheatSheet)}
-                    className={`p-1 px-3 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-all border ${
-                      showCheatSheet
-                        ? theme === "dark" ? "bg-white text-[#2D2926] border-white" : "bg-[#2D2926] text-white border-[#2D2926]"
-                        : theme === "dark"
-                          ? "bg-transparent text-[#A69F94] border-[#3D3A37] hover:text-white"
-                          : "bg-transparent text-[#8C857B] border-[#E5E2DA] hover:text-[#2D2926]"
-                    }`}
-                  >
-                    <HelpCircle className="w-3.5 h-3.5" />
-                    <span>Typing Guide</span>
-                  </button>
+                {/* Slider Font Size */}
+                <div className="flex items-center gap-2">
+                  <span className={`font-bold uppercase tracking-widest text-[9px] ${
+                    theme === "dark" ? "text-[#A69F94]" : "text-[#8C857B]"
+                  }`}>Size:</span>
+                  <input
+                    type="range"
+                    min="14"
+                    max="30"
+                    value={fontSize}
+                    onChange={(e) => setFontSize(parseInt(e.target.value, 10))}
+                    className="w-16 md:w-24 accent-current h-0.5 bg-black/10 rounded cursor-pointer"
+                  />
+                  <span className="font-mono text-[10px] font-bold w-6">{fontSize}px</span>
                 </div>
-              </footer>
-            </div>
-          </div>
 
-        </section>
+                {/* Typing Guide Button */}
+                <button
+                  onClick={() => setShowCheatSheet(!showCheatSheet)}
+                  className={`p-1 px-3 rounded text-[9px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer transition-all border ${
+                    showCheatSheet
+                      ? theme === "dark" ? "bg-white text-[#2D2926] border-white" : "bg-[#2D2926] text-white border-[#2D2926]"
+                      : theme === "dark"
+                        ? "bg-transparent text-[#A69F94] border-[#3D3A37] hover:text-white"
+                        : "bg-transparent text-[#8C857B] border-[#E5E2DA] hover:text-[#2D2926]"
+                  }`}
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  <span>Typing Guide</span>
+                </button>
+              </div>
+            </footer>
+          )}
+        </div>
 
-        {/* Floating / Sliding Collapsible Cheat Sheet Guide */}
-        {showCheatSheet && (
-          <aside className="w-80 shrink-0 h-full shadow-2xl z-20">
-            <CheatSheet onClose={() => setShowCheatSheet(false)} theme={theme} />
-          </aside>
-        )}
+      </section>
 
-      </main>
+      {/* Floating / Sliding Collapsible Cheat Sheet Guide */}
+      {showCheatSheet && (
+        <aside className="w-80 shrink-0 h-full shadow-2xl z-20">
+          <CheatSheet onClose={() => setShowCheatSheet(false)} theme={theme} />
+        </aside>
+      )}
+
     </div>
   );
 }
