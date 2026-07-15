@@ -257,20 +257,8 @@ export default function App() {
       const trimmedBase = customApiUrl.trim().replace(/\/+$/, "");
       return `${trimmedBase}${endpoint}`;
     }
-    
-    const isLocalOrDevServer = 
-      window.location.hostname === "localhost" || 
-      window.location.hostname === "127.0.0.1" || 
-      window.location.hostname.includes(".run.app") || 
-      window.location.hostname.includes("aistudio.google");
-      
-    if (isLocalOrDevServer) {
-      return endpoint;
-    }
-    
-    // Default fallback to the main Cloud Run environment
-    const prodServer = "https://ais-pre-tktf4o5qgtaoir3gqvewlj-867644148803.europe-west2.run.app";
-    return `${prodServer}${endpoint}`;
+    // Relative path is always correct since Express serves both frontend and backend API on the same port
+    return endpoint;
   };
 
   // Toast notifications
@@ -401,10 +389,12 @@ export default function App() {
         return { ...prev, books: updatedBooks, updatedAt: Date.now() };
       });
 
-      // Auto-rearranging / page overflow split logic (customizable linesPerPage, e.g. 30-40 lines)
+      // Auto-rearranging / page overflow split logic (customizable linesPerPage OR 4098 character limit)
       const text = editor.getText();
       const lines = text.split("\n");
       const targetLinesLimit = linesPerPageRef.current;
+      const charLimit = 4098;
+
       if (lines.length > targetLinesLimit) {
         const keptLines = lines.slice(0, targetLinesLimit).join("\n");
         const overflowLines = lines.slice(targetLinesLimit).join("\n");
@@ -415,6 +405,30 @@ export default function App() {
           .join("");
 
         const keptHTML = keptLines
+          .split("\n")
+          .map((line) => `<p>${line}</p>`)
+          .join("");
+
+        if (freshSel.chapterId && freshSel.sceneId && freshSel.pageId) {
+          handleSplitPage(
+            freshSel.chapterId,
+            freshSel.sceneId,
+            freshSel.pageId,
+            keptHTML,
+            overflowHTML
+          );
+        }
+      } else if (text.length > charLimit) {
+        // Split exactly at 4098 characters to guarantee page capacity bounds
+        const keptText = text.substring(0, charLimit);
+        const overflowText = text.substring(charLimit);
+
+        const keptHTML = keptText
+          .split("\n")
+          .map((line) => `<p>${line}</p>`)
+          .join("");
+
+        const overflowHTML = overflowText
           .split("\n")
           .map((line) => `<p>${line}</p>`)
           .join("");
@@ -1989,6 +2003,12 @@ export default function App() {
                       <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Page Words:</span>
                       <span className="font-mono font-bold text-sm">{activePage.wordCount}</span>
                     </div>
+                    <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/5 ${
+                      theme === "dark" ? "bg-white/5 text-white" : "bg-[#FAF9F6] text-[#2D2926]"
+                    }`}>
+                      <span className="text-[9px] font-bold uppercase tracking-wider text-[#8C857B]">Page Chars:</span>
+                      <span className="font-mono font-bold text-sm">{(activePage.content || "").replace(/<[^>]*>/g, "").length}/4098</span>
+                    </div>
                     {activeScene && (
                       <div className="hidden sm:flex items-center gap-1.5 px-2 py-0.5">
                         <span className="text-[9px] font-bold uppercase tracking-wider">Scene:</span>
@@ -2186,21 +2206,6 @@ export default function App() {
                     />
                     <span className="font-mono text-[10px] font-bold w-6">{fontSize}px</span>
                   </div>
-
-                  {/* Auto Sync Checkbox */}
-                  {syncKey.trim() && (
-                    <label className={`flex items-center gap-1.5 cursor-pointer text-[9px] font-bold uppercase tracking-wider ${
-                      theme === "dark" ? "text-[#A69F94] hover:text-white" : "text-[#8C857B] hover:text-[#2D2926]"
-                    }`}>
-                      <input
-                        type="checkbox"
-                        checked={autoSync}
-                        onChange={(e) => setAutoSync(e.target.checked)}
-                        className="accent-current rounded"
-                      />
-                      <span>Auto-Sync</span>
-                    </label>
-                  )}
 
                   {/* Typing Guide Button */}
                   <button

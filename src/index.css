@@ -51,6 +51,19 @@ body {
   box-sizing: border-box;
 }
 
+@media (max-width: 768px) {
+  .tiptap-page {
+    width: 100% !important;
+    height: auto !important;
+    min-height: 500px !important;
+    padding: 24px 16px !important;
+    margin-bottom: 16px !important;
+  }
+  .tiptap-page::after {
+    bottom: 12px !important;
+  }
+}
+
 /* Theme-specific styles for A4 paper page */
 .theme-dark .tiptap-page {
   background: #2D2926;
